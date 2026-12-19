@@ -1,0 +1,162 @@
+name: Build Android APK (BlenderX + AI)
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+    inputs:
+      flavor:
+        description: "Build flavor"
+        type: choice
+        default: lite
+        options:
+          - lite
+          - full
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      FLAVOR: ${{ inputs.flavor || 'lite' }}
+      GIT_TERMINAL_PROMPT: "0"
+      PIP_BREAK_SYSTEM_PACKAGES: "1"
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: false
+          lfs: false
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /opt/microsoft \
+            /usr/local/share/chromium 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          df -h /
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential gcc-14 g++-14 cmake ninja-build patchelf zip unzip \
+            git-lfs python3 python3-pip pkg-config ca-certificates curl
+
+      - name: Install Android SDK + NDK r30 beta1
+        run: |
+          export ANDROID_HOME="$HOME/android-sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl -fL --retry 3 -o /tmp/cmdline-tools.zip \
+            https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools-unpack
+          mv /tmp/cmdline-tools-unpack/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" "build-tools;35.0.1" "platforms;android-35"
+          curl -fL --retry 3 -o /tmp/ndk.zip \
+            https://dl.google.com/android/repository/android-ndk-r30-beta1-linux.zip
+          mkdir -p "$ANDROID_HOME/ndk" /tmp/ndk-unpack
+          unzip -q /tmp/ndk.zip -d /tmp/ndk-unpack
+          mv /tmp/ndk-unpack/android-ndk-r30-beta1 "$ANDROID_HOME/ndk/30.0.14904198-beta1"
+          rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-tools-unpack /tmp/ndk.zip /tmp/ndk-unpack
+          ls -la "$ANDROID_HOME/ndk/30.0.14904198-beta1" | head
+          test -f "$ANDROID_HOME/ndk/30.0.14904198-beta1/source.properties"
+
+      - name: Fetch LFS assets and prebuilt libraries
+        run: |
+          git config --local credential.https://projects.blender.org.helper \
+            '!f() { echo username=; echo password=; }; f'
+          git config --local lfs.url https://projects.blender.org/blender/blender.git/info/lfs
+          git lfs install --local
+          git lfs pull --include="release/datafiles/**,assets/**,scripts/startup/**"
+
+          git -c submodule.lib.android_arm64.update=checkout \
+            submodule update --init lib/android_arm64
+          git -c submodule.lib.linux_x64.update=checkout \
+            submodule update --init lib/linux_x64
+
+          for d in lib/android_arm64 lib/linux_x64; do
+            git -C "$d" config credential.https://projects.blender.org.helper \
+              '!f() { echo username=; echo password=; }; f'
+            git -C "$d" lfs install --local
+            git -C "$d" lfs pull
+          done
+          du -sh lib/android_arm64 lib/linux_x64 release/datafiles assets
+
+      - name: Fetch Vulkan headers 1.4.341
+        run: |
+          VER=1.4.341
+          curl -fL --retry 3 -o /tmp/vh.tar.gz \
+            "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v${VER}.tar.gz"
+          tar -xzf /tmp/vh.tar.gz -C /tmp "Vulkan-Headers-${VER}/include"
+          mkdir -p ../blender_build_android/lib/vulkan_headers
+          cp -R "/tmp/Vulkan-Headers-${VER}/include" \
+            ../blender_build_android/lib/vulkan_headers/
+          rm -rf /tmp/vh.tar.gz "/tmp/Vulkan-Headers-${VER}"
+
+      - name: Build APK (${{ env.FLAVOR }})
+        run: |
+          echo "Building flavor: $FLAVOR"
+          bash build_files/android/build_apk.sh "$FLAVOR" 2>&1 | tee build.log
+
+      - name: Verify APK
+        run: |
+          APK="../blender_build_android/android_apk_stage_${FLAVOR}/blender-${FLAVOR}.apk"
+          ls -lh "$APK"
+          unzip -l "$APK" | grep -E 'classes.dex|lib/arm64-v8a/libblender.so|blender_runtime.zip' | head
+          APK_DIR="$(dirname "$PWD")"
+          cp "$APK" "blender-android-${FLAVOR}.apk"
+          sha256sum "blender-android-${FLAVOR}.apk"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-android-${{ env.FLAVOR }}-apk
+          path: blender-android-${{ env.FLAVOR }}.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Publish APK to GitHub Releases
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ASSET="blender-android-${FLAVOR}.apk"
+          if gh release view apk-latest >/dev/null 2>&1; then
+            gh release upload apk-latest "$ASSET" --clobber
+          else
+            gh release create apk-latest "$ASSET" \
+              --title "Blender Android AI APK" \
+              --notes "Blender Android (arm64-v8a) + Lumina/Nebulon Cloudflare AI remote control. Flavor: ${FLAVOR}. Built by GitHub Actions from commit ${GITHUB_SHA}." \
+              --target "$GITHUB_SHA"
+          fi
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_id }}
+          path: |
+            build.log
+          if-no-files-found: ignore
+          retention-days: 3
