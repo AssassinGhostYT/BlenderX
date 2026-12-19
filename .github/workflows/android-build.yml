@@ -89,10 +89,9 @@ jobs:
           git lfs install --local
           git lfs pull --include="release/datafiles/**,assets/**,scripts/startup/**"
 
-          git -c submodule.lib.android_arm64.update=checkout \
-            submodule update --init lib/android_arm64
-          git -c submodule.lib.linux_x64.update=checkout \
-            submodule update --init lib/linux_x64
+          git submodule update --init lib/android_arm64
+          git config -f .gitmodules submodule.lib/linux_x64.update checkout
+          git submodule update --init lib/linux_x64
 
           for d in lib/android_arm64 lib/linux_x64; do
             git -C "$d" config credential.https://projects.blender.org.helper \
@@ -113,8 +112,9 @@ jobs:
             ../blender_build_android/lib/vulkan_headers/
           rm -rf /tmp/vh.tar.gz "/tmp/Vulkan-Headers-${VER}"
 
-      - name: Build APK (${{ env.FLAVOR }})
+      - name: Build APK
         run: |
+          set -o pipefail
           echo "Building flavor: $FLAVOR"
           bash build_files/android/build_apk.sh "$FLAVOR" 2>&1 | tee build.log
 
@@ -123,7 +123,6 @@ jobs:
           APK="../blender_build_android/android_apk_stage_${FLAVOR}/blender-${FLAVOR}.apk"
           ls -lh "$APK"
           unzip -l "$APK" | grep -E 'classes.dex|lib/arm64-v8a/libblender.so|blender_runtime.zip' | head
-          APK_DIR="$(dirname "$PWD")"
           cp "$APK" "blender-android-${FLAVOR}.apk"
           sha256sum "blender-android-${FLAVOR}.apk"
 
