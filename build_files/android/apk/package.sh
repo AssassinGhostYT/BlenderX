@@ -376,8 +376,10 @@ fi
 # needs it in the manifest itself, so stage a copy carrying it.
 MANIFEST_SRC="$REPO_ROOT/release/android/app/src/main/AndroidManifest.xml"
 MANIFEST="$STAGE/AndroidManifest.xml"
-sed '0,/<manifest /s|<manifest |<manifest package="org.blender.blender" |' \
-  "$MANIFEST_SRC" > "$MANIFEST"
+APP_PACKAGE="${BLENDER_ANDROID_PACKAGE:-org.blender.blender}"
+sed -e "0,/<manifest /s|<manifest |<manifest package=\"${APP_PACKAGE}\" |" \
+    -e '0,/android:versionCode="[0-9]*"/s//android:versionCode="1"/' \
+    "$MANIFEST_SRC" > "$MANIFEST"
 # Passed positionally rather than with -R: that flag means overlay, and an
 # overlay may only replace resources that already exist, so anything new (the
 # splash theme) is rejected.
@@ -411,6 +413,9 @@ if [ -n "${BLENDER_ANDROID_KEYSTORE:-}" ]; then
   [ -n "${BLENDER_ANDROID_KEY_ALIAS:-}" ] && set -- "$@" --ks-key-alias "$BLENDER_ANDROID_KEY_ALIAS"
   if [ -n "${BLENDER_ANDROID_KEYSTORE_PASS:-}" ]; then
     set -- "$@" --ks-pass "env:$BLENDER_ANDROID_KEYSTORE_PASS"
+  fi
+  if [ -n "${BLENDER_ANDROID_KEY_PASS:-}" ]; then
+    set -- "$@" --key-pass "env:$BLENDER_ANDROID_KEY_PASS"
   fi
   echo "[apk] signing with $BLENDER_ANDROID_KEYSTORE"
   "$BT/apksigner" "$@" "$OUT"

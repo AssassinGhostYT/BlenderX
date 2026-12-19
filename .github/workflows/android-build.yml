@@ -113,6 +113,12 @@ jobs:
           rm -rf /tmp/vh.tar.gz "/tmp/Vulkan-Headers-${VER}"
 
       - name: Build APK
+        env:
+          BLENDER_ANDROID_KEYSTORE: ${{ github.workspace }}/build_files/android/apk/blenderx-debug.keystore
+          BLENDER_ANDROID_KEYSTORE_PASS: android
+          BLENDER_ANDROID_KEY_PASS: android
+          BLENDER_ANDROID_KEY_ALIAS: blenderx
+          BLENDER_ANDROID_PACKAGE: org.blender.blenderx
         run: |
           set -o pipefail
           echo "Building flavor: $FLAVOR"
