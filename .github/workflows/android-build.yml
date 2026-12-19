@@ -115,10 +115,12 @@ jobs:
       - name: Build APK
         env:
           BLENDER_ANDROID_KEYSTORE: ${{ github.workspace }}/build_files/android/apk/blenderx-debug.keystore
-          BLENDER_ANDROID_KEYSTORE_PASS: android
-          BLENDER_ANDROID_KEY_PASS: android
+          BLENDER_ANDROID_KEYSTORE_PASS: BLENDERX_KEYSTORE_PASS
+          BLENDER_ANDROID_KEY_PASS: BLENDERX_KEY_PASS
           BLENDER_ANDROID_KEY_ALIAS: blenderx
           BLENDER_ANDROID_PACKAGE: org.blender.blenderx
+          BLENDERX_KEYSTORE_PASS: android
+          BLENDERX_KEY_PASS: android
         run: |
           set -o pipefail
           echo "Building flavor: $FLAVOR"
