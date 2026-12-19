@@ -348,16 +348,19 @@ echo "[apk] bundled $(ls "$JNI" | wc -l | tr -d ' ') native libraries ($(du -sh 
 ( cd "$PAYLOAD" && zip -qr -X "$ASSETS/blender_runtime.zip" . )
 echo "[apk] runtime payload: $(du -sh "$ASSETS/blender_runtime.zip" | cut -f1)"
 
-echo "[apk] compiling BlenderActivity"
+echo "[apk] compiling BlenderActivity + SDL Java sources"
 mkdir -p "$STAGE/javac" "$STAGE/dex"
-"$JAVA_HOME/bin/javac" -classpath "$ANDROID_JAR" -source 17 -target 17 \
+# The native libraries use SDLActivity (org.libsdl.app.*) as their JNI entry point,
+# matching the upstream release/android application project.
+APP_JAVA="$REPO_ROOT/release/android/app/src/main/java"
+"$JAVA_HOME/bin/javac" -encoding UTF-8 -classpath "$ANDROID_JAR" -source 17 -target 17 \
   -d "$STAGE/javac" \
-  "$SCRIPT_DIR/app/src/main/java/org/blender/blender/BlenderActivity.java"
+  $(find "$APP_JAVA" -name '*.java')
 "$BT/d8" --min-api "$ANDROID_API" --output "$STAGE/dex" \
   $(find "$STAGE/javac" -name '*.class')
 
-echo "[apk] compiling resources (launcher icon)"
-RES_SRC="$SCRIPT_DIR/app/src/main/res"
+echo "[apk] compiling resources (upstream launcher icon + theme)"
+RES_SRC="$REPO_ROOT/release/android/app/src/main/res"
 mkdir -p "$STAGE/rescompiled"
 "$BT/aapt2" compile --dir "$RES_SRC" -o "$STAGE/rescompiled/res.zip"
 
@@ -369,11 +372,17 @@ if [ -n "${BLENDER_ANDROID_DEBUGGABLE:-}" ]; then
   AAPT_DEBUG="--debug-mode"
   echo "[apk] debuggable build"
 fi
+# The upstream manifest gets its package name from Gradle's `namespace`; aapt2
+# needs it in the manifest itself, so stage a copy carrying it.
+MANIFEST_SRC="$REPO_ROOT/release/android/app/src/main/AndroidManifest.xml"
+MANIFEST="$STAGE/AndroidManifest.xml"
+sed '0,/<manifest /s|<manifest |<manifest package="org.blender.blender" |' \
+  "$MANIFEST_SRC" > "$MANIFEST"
 # Passed positionally rather than with -R: that flag means overlay, and an
 # overlay may only replace resources that already exist, so anything new (the
 # splash theme) is rejected.
 "$BT/aapt2" link -o "$STAGE/base.apk" -I "$ANDROID_JAR" $AAPT_DEBUG \
-  --manifest "$SCRIPT_DIR/app/src/main/AndroidManifest.xml" \
+  --manifest "$MANIFEST" \
   "$STAGE/rescompiled/res.zip" \
   -A "$ASSETS" -0 zip \
   --min-sdk-version "$ANDROID_API" --target-sdk-version "$ANDROID_TARGET_API"

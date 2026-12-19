@@ -87,7 +87,7 @@ jobs:
             '!f() { echo username=; echo password=; }; f'
           git config --local lfs.url https://projects.blender.org/blender/blender.git/info/lfs
           git lfs install --local
-          git lfs pull --include="release/datafiles/**,assets/**,scripts/startup/**"
+          git lfs pull --include="release/datafiles/**,release/android/**,assets/**,scripts/startup/**"
 
           git submodule update --init lib/android_arm64
           git config -f .gitmodules submodule.lib/linux_x64.update checkout
