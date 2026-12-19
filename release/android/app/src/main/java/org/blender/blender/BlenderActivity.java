@@ -62,6 +62,8 @@ import org.libsdl.app.SDLSurface;
 public class BlenderActivity extends SDLActivity {
     private static final String LOG_TAG = "blender";
     private static final String RUNTIME_ZIP = "blender_runtime.zip";
+    /* Runtime files live under <extract_dir>/<version>/, matching the portable install tree layout. */
+    private static final String RUNTIME_VERSION_DIR = "5.3";
 
     /* AI_REMOTE_CONTROL: Lumina/Nebulon Cloudflare relay + Blender Python bridge. */
     private static final String VERSION = "5.3";
@@ -241,16 +243,17 @@ public class BlenderActivity extends SDLActivity {
     }
 
     private void extractRuntimeZip(File extractDir) throws IOException {
-        if (!extractDir.mkdirs() && !extractDir.isDirectory()) {
-            throw new IOException("Failed to create " + extractDir);
+        File runtimeDir = new File(extractDir, RUNTIME_VERSION_DIR);
+        if (!runtimeDir.mkdirs() && !runtimeDir.isDirectory()) {
+            throw new IOException("Failed to create " + runtimeDir);
         }
-        String rootPath = extractDir.getCanonicalPath() + File.separator;
+        String rootPath = runtimeDir.getCanonicalPath() + File.separator;
         try (InputStream in = getAssets().open(RUNTIME_ZIP);
              ZipInputStream zis = new ZipInputStream(in)) {
             ZipEntry entry;
             byte[] buffer = new byte[65536];
             while ((entry = zis.getNextEntry()) != null) {
-                File out = new File(extractDir, entry.getName());
+                File out = new File(runtimeDir, entry.getName());
                 String outPath = out.getCanonicalPath();
                 if (!outPath.startsWith(rootPath)) {
                     throw new IOException("Invalid runtime zip entry: " + entry.getName());
