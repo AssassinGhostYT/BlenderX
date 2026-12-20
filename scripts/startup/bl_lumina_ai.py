@@ -240,14 +240,13 @@ def _on_provider(self, context):
     _on_setting(self, context)
 
 
-def _init_scene(sc):
-    if sc.get("_lumina_ai_init"):
-        return
-    sc["_lumina_ai_init"] = 1
-    sc.lumina_ai_provider = _CFG.get("provider", "opencode")
-    sc.lumina_ai_model = _CFG.get("model", _DEFAULT_MODELS.get(sc.lumina_ai_provider, ""))
+def _sync_scene(sc):
+    provider = _CFG.get("provider")
+    if provider not in ("opencode", "gemini"):
+        provider = "opencode"
+    sc.lumina_ai_provider = provider
+    sc.lumina_ai_model = _CFG.get("model") or _DEFAULT_MODELS.get(provider, "")
     sc.lumina_ai_key = _CFG.get("key", "")
-    sc.lumina_ai_input = ""
     sc.lumina_ai_status = "Listo"
 
 
@@ -951,7 +950,7 @@ def _on_load(*_args):
     try:
         sc = bpy.context.scene
         if sc is not None:
-            _init_scene(sc)
+            _sync_scene(sc)
     except Exception:
         pass
 
@@ -964,29 +963,31 @@ def register():
         bpy.utils.register_class(cls)
 
     bpy.types.Scene.lumina_ai_input = StringProperty(
-        name="Mensaje", description="Escribe aquí lo que quieres que haga la AI", default=""
+        name="Mensaje", description="Escribe aquí lo que quieres que haga la AI", default="",
+        options={"SKIP_SAVE"},
     )
     bpy.types.Scene.lumina_ai_provider = EnumProperty(
         name="Proveedor", items=_PROVIDERS,
         default=_CFG.get("provider") if _CFG.get("provider") in ("opencode", "gemini") else "opencode",
-        update=_on_provider,
+        update=_on_provider, options={"SKIP_SAVE"},
     )
     bpy.types.Scene.lumina_ai_model = StringProperty(
-        name="Modelo", default=_CFG.get("model") or _DEFAULT_MODELS["opencode"], update=_on_setting
+        name="Modelo", default=_CFG.get("model") or _DEFAULT_MODELS["opencode"],
+        update=_on_setting, options={"SKIP_SAVE"},
     )
     bpy.types.Scene.lumina_ai_key = StringProperty(
-        name="API Key", subtype="PASSWORD", default=_CFG.get("key", ""), update=_on_setting
+        name="API Key", subtype="PASSWORD", default=_CFG.get("key", ""),
+        update=_on_setting, options={"SKIP_SAVE"},
     )
-    bpy.types.Scene.lumina_ai_status = StringProperty(name="Estado", default="Listo")
-    bpy.types.Scene.lumina_ai_show_settings = BoolProperty(name="Ajustes", default=True)
+    bpy.types.Scene.lumina_ai_status = StringProperty(
+        name="Estado", default="Listo", options={"SKIP_SAVE"},
+    )
+    bpy.types.Scene.lumina_ai_show_settings = BoolProperty(
+        name="Ajustes", default=True, options={"SKIP_SAVE"},
+    )
 
     bpy.types.VIEW3D_HT_header.append(_draw_header)
 
-    for sc in bpy.data.scenes:
-        try:
-            _init_scene(sc)
-        except Exception:
-            pass
     if not any(getattr(h, "__name__", "") == "_on_load" for h in bpy.app.handlers.load_post):
         bpy.app.handlers.load_post.append(_on_load)
 
