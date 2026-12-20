@@ -62,6 +62,8 @@ _MODEL_PRESETS = [
     ("gemini", "gemini-2.0-flash", "Gemini 2.0 Flash"),
 ]
 
+_GEMINI_MODEL_NAMES = {model for prov, model, _label in _MODEL_PRESETS if prov == "gemini"}
+
 _SYSTEM_HEAD = """Eres Lumina AI, un agente experto dentro de Blender (Blender 5.3 en Android).
 Trabajas directamente sobre el archivo .blend abierto y tienes control TOTAL de Blender.
 
@@ -240,7 +242,11 @@ def _on_provider(self, context):
     provider = getattr(self, "lumina_ai_provider", "opencode")
     default = _DEFAULT_MODELS.get(provider, "")
     model = getattr(self, "lumina_ai_model", "")
-    if not model or model in _DEFAULT_MODELS.values():
+    if not model:
+        self.lumina_ai_model = default
+    elif provider == "gemini" and not model.startswith("gemini"):
+        self.lumina_ai_model = default
+    elif provider == "opencode" and model in _GEMINI_MODEL_NAMES:
         self.lumina_ai_model = default
     _on_setting(self, context)
 
