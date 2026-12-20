@@ -36,6 +36,7 @@ _JOBS = queue.Queue()
 _UI = queue.Queue()
 _CFG = {}
 _TIMER_OK = False
+_SYNCING = False
 
 _DEFAULT_MODELS = {
     "opencode": "deepseek-v4.1-flash-free",
@@ -225,6 +226,8 @@ def _save_cfg(sc=None):
 
 
 def _on_setting(self, context):
+    if _SYNCING:
+        return
     _CFG["provider"] = getattr(self, "lumina_ai_provider", "opencode")
     _CFG["model"] = getattr(self, "lumina_ai_model", "")
     _CFG["key"] = getattr(self, "lumina_ai_key", "")
@@ -232,6 +235,8 @@ def _on_setting(self, context):
 
 
 def _on_provider(self, context):
+    if _SYNCING:
+        return
     provider = getattr(self, "lumina_ai_provider", "opencode")
     default = _DEFAULT_MODELS.get(provider, "")
     model = getattr(self, "lumina_ai_model", "")
@@ -241,13 +246,18 @@ def _on_provider(self, context):
 
 
 def _sync_scene(sc):
+    global _SYNCING
     provider = _CFG.get("provider")
     if provider not in ("opencode", "gemini"):
         provider = "opencode"
-    sc.lumina_ai_provider = provider
-    sc.lumina_ai_model = _CFG.get("model") or _DEFAULT_MODELS.get(provider, "")
-    sc.lumina_ai_key = _CFG.get("key", "")
-    sc.lumina_ai_status = "Listo"
+    _SYNCING = True
+    try:
+        sc.lumina_ai_provider = provider
+        sc.lumina_ai_model = _CFG.get("model") or _DEFAULT_MODELS.get(provider, "")
+        sc.lumina_ai_key = _CFG.get("key", "")
+        sc.lumina_ai_status = "Listo"
+    finally:
+        _SYNCING = False
 
 
 # --------------------------------------------------------------------------- context
@@ -535,7 +545,9 @@ def _run_opencode(key, model, system, user_text):
             ):
                 # Some models reject inline images: drop them and retry.
                 parts = [p for p in last_content if p.get("type") != "image_url"]
-                if parts:
+                if len(parts) == 1 and parts[0].get("type") == "text":
+                    messages[-1]["content"] = parts[0].get("text", "")
+                elif parts:
                     messages[-1]["content"] = parts
                 else:
                     messages.pop()
@@ -683,6 +695,7 @@ def _drain_ui():
             _HISTORY.append({"role": ev[1], "text": ev[2]})
             if len(_HISTORY) > _MAX_HISTORY:
                 del _HISTORY[: len(_HISTORY) - _MAX_HISTORY]
+            _save_cfg()
             try:
                 sc = bpy.context.scene
                 if sc is not None:
