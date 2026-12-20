@@ -413,7 +413,7 @@ public class BlenderActivity extends SDLActivity {
     if (aiBridge != null) {
       return;
     }
-    aiBridge = new AiBridge(AI_SERVER, AI_SECRET, Build.MANUFACTURER + " " + Build.MODEL);
+    aiBridge = new AiBridge(AI_SERVER, AI_SECRET, Build.MANUFACTURER + " " + Build.MODEL, new File(getFilesDir(), "home"));
     aiBridge.start();
   }
 
@@ -438,7 +438,9 @@ public class BlenderActivity extends SDLActivity {
 
   private static final class AiBridge {
     private final String wsUrl;
+    private final String server;
     private final String device;
+    private final File statusFile;
     private final ExecutorService calls = Executors.newSingleThreadExecutor(r -> {
       Thread t = new Thread(r, "BlenderAI-tool");
       t.setDaemon(true);
@@ -453,11 +455,13 @@ public class BlenderActivity extends SDLActivity {
     private volatile SimpleWebSocket socket;
     private Thread connector;
 
-    AiBridge(String server, String secret, String device) {
+    AiBridge(String server, String secret, String device, File homeDir) {
       String base = server == null ? "" : server.trim();
       while (base.endsWith("/")) {
         base = base.substring(0, base.length() - 1);
       }
+      this.server = base;
+      this.statusFile = new File(homeDir, "lumina_remote_status.json");
       String wsBase;
       if (base.startsWith("https://")) {
         wsBase = "wss://" + base.substring(8);
@@ -472,11 +476,42 @@ public class BlenderActivity extends SDLActivity {
       this.device = device == null ? "Android" : device;
     }
 
+    private synchronized void writeStatus(String state, String detail) {
+      try {
+        File parent = statusFile.getParentFile();
+        if (parent != null && !parent.exists()) {
+          parent.mkdirs();
+        }
+        Map<String, Object> info = new LinkedHashMap<>();
+        info.put("state", state);
+        info.put("detail", detail == null ? "" : detail);
+        info.put("server", server);
+        info.put("device", device);
+        info.put("updated", System.currentTimeMillis());
+        String json = Json.stringify(info);
+        File tmp = new File(statusFile.getParentFile(), statusFile.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+          out.write(json.getBytes(StandardCharsets.UTF_8));
+          out.flush();
+        }
+        try {
+          Files.move(tmp.toPath(), statusFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        }
+        catch (Exception ex) {
+          Files.move(tmp.toPath(), statusFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
+      }
+      catch (Exception ex) {
+        Log.w(TAG, "AI status write failed: " + ex.getMessage());
+      }
+    }
+
     void start() {
       if (running) {
         return;
       }
       running = true;
+      writeStatus("connecting", "Iniciando conexión...");
       connector = new Thread(this::connectLoop, "BlenderAI-connect");
       connector.setDaemon(true);
       connector.start();
@@ -505,6 +540,7 @@ public class BlenderActivity extends SDLActivity {
       }
       keepAlive.shutdownNow();
       calls.shutdownNow();
+      writeStatus("disconnected", "IA remota apagada");
     }
 
     private void connectLoop() {
@@ -533,11 +569,14 @@ public class BlenderActivity extends SDLActivity {
           hello.put("ver", VERSION);
           hello.put("device", device);
           ws.sendText(Json.stringify(hello));
+          Log.i(TAG, "AI worker connected");
+          writeStatus("connected", "Relay Cloudflare activo");
           ws.readLoop();
         }
         catch (Exception ex) {
           if (running) {
             Log.w(TAG, "AI connection error: " + ex.getMessage());
+            writeStatus("connecting", "Reintentando conexión...");
           }
         }
         finally {
@@ -547,8 +586,12 @@ public class BlenderActivity extends SDLActivity {
           if (ws != null) {
             ws.close();
           }
+          if (running) {
+            writeStatus("connecting", "Conexión interrumpida, reconectando...");
+          }
         }
         if (!running) {
+          writeStatus("disconnected", "IA remota apagada");
           break;
         }
         long delay = Math.min(30000L, 1000L << Math.min(5, attempt++));

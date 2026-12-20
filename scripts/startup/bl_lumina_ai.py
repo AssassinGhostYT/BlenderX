@@ -22,6 +22,7 @@ import re
 import ssl
 import sys
 import threading
+import time
 import traceback
 
 import bpy
@@ -39,30 +40,63 @@ _TIMER_OK = False
 _SYNCING = False
 
 _DEFAULT_MODELS = {
+    "pollinations": "openai-fast",
     "opencode": "deepseek-v4.1-flash-free",
     "gemini": "gemini-2.5-flash",
+    "openrouter": "z-ai/glm-5.3:free",
+    "custom": "",
 }
 
 _PROVIDERS = [
+    ("pollinations", "Pollinations (gratis, sin key)", "Gratis y sin API key"),
     ("opencode", "OpenCode Zen", "API key de OpenCode Zen"),
     ("gemini", "Google Gemini", "API key de Google AI Studio"),
+    ("openrouter", "OpenRouter", "API key de OpenRouter"),
+    ("custom", "Personalizado (OpenAI compatible)", "URL base /v1 + key opcional"),
 ]
 
+_VALID_PROVIDERS = tuple(p[0] for p in _PROVIDERS)
+
+_NEEDS_KEY = {
+    "pollinations": False,
+    "opencode": True,
+    "gemini": True,
+    "openrouter": True,
+    "custom": False,
+}
+
 _MODEL_PRESETS = [
+    ("pollinations", "openai-fast", "Pollinations · openai-fast (gratis)"),
+    ("opencode", "deepseek-v4.1-flash", "OpenCode · DeepSeek V4.1 Flash"),
+    ("opencode", "qwen3.8-flash", "OpenCode · Qwen3.8 Flash"),
+    ("opencode", "gemini-3.5-flash-lite", "OpenCode · Gemini 3.5 Flash Lite"),
+    ("opencode", "big-pickle", "OpenCode · Big Pickle"),
     ("opencode", "deepseek-v4.1-flash-free", "OpenCode · DeepSeek V4.1 Flash Free"),
     ("opencode", "glm-5.3-flash-free", "OpenCode · GLM-5.3 Flash Free"),
     ("opencode", "mimo-v2.6-flash-free", "OpenCode · MiMo-V2.6 Flash Free"),
     ("opencode", "nemotron-3-ultra-free", "OpenCode · Nemotron 3 Ultra Free"),
-    ("opencode", "qwen3.8-flash", "OpenCode · Qwen3.8 Flash"),
-    ("opencode", "gemini-3.5-flash-lite", "OpenCode · Gemini 3.5 Flash Lite"),
-    ("opencode", "deepseek-v4.1-flash", "OpenCode · DeepSeek V4.1 Flash"),
+    ("opencode", "nemotron-3.5-lightning-free", "OpenCode · Nemotron 3.5 Lightning Free"),
     ("gemini", "gemini-2.5-flash", "Gemini 2.5 Flash"),
     ("gemini", "gemini-2.5-pro", "Gemini 2.5 Pro"),
     ("gemini", "gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite"),
     ("gemini", "gemini-2.0-flash", "Gemini 2.0 Flash"),
+    ("gemini", "gemini-2.0-flash-lite", "Gemini 2.0 Flash Lite"),
+    ("openrouter", "openrouter/free", "OpenRouter · openrouter/free"),
+    ("openrouter", "z-ai/glm-5.3:free", "OpenRouter · GLM 5.3 (free)"),
+    ("openrouter", "nvidia/nemotron-3.5-super-vl:free", "OpenRouter · Nemotron 3.5 Super VL (free)"),
+    ("openrouter", "nvidia/nemotron-3.5-lightning:free", "OpenRouter · Nemotron 3.5 Lightning (free)"),
+    ("openrouter", "google/gemma-4-31b-it:free", "OpenRouter · Gemma 4 31B (free)"),
+    ("openrouter", "liquid/lfm-3-1.7b:free", "OpenRouter · LFM 3 1.7B (free)"),
 ]
 
-_GEMINI_MODEL_NAMES = {model for prov, model, _label in _MODEL_PRESETS if prov == "gemini"}
+_REMOTE_SERVER = "https://lumina.brayanhernandez385.workers.dev"
+_REMOTE_SECRET = "E0n4-ff7Pid1Qvz-muR69nKeFBtFMmhsEQNQQvvw"
+_REMOTE_STATUS = {}
+_REMOTE_STATUS_MTIME = -1.0
+_REMOTE_STATUS_CHECK = 0.0
+_REMOTE_LAST_SIG = None
+_LIVE_MODELS = {}
+_MODELS_ERROR = {}
 
 _SYSTEM_HEAD = """Eres Lumina AI, un agente experto dentro de Blender (Blender 5.3 en Android).
 Trabajas directamente sobre el archivo .blend abierto y tienes control TOTAL de Blender.
@@ -191,12 +225,14 @@ def _load_cfg():
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
-            if data.get("provider") in ("opencode", "gemini"):
+            if data.get("provider") in _VALID_PROVIDERS:
                 _CFG["provider"] = data.get("provider")
             if isinstance(data.get("model"), str) and data.get("model").strip():
                 _CFG["model"] = data.get("model").strip()
             if isinstance(data.get("key"), str):
                 _CFG["key"] = data.get("key")
+            if isinstance(data.get("base_url"), str):
+                _CFG["base_url"] = data.get("base_url").strip()
             hist = data.get("history")
             if isinstance(hist, list):
                 _HISTORY = [
@@ -210,9 +246,10 @@ def _load_cfg():
 
 def _save_cfg(sc=None):
     data = {
-        "provider": _CFG.get("provider", "opencode"),
-        "model": _CFG.get("model", _DEFAULT_MODELS["opencode"]),
+        "provider": _CFG.get("provider", "pollinations"),
+        "model": _CFG.get("model", _DEFAULT_MODELS["pollinations"]),
         "key": _CFG.get("key", ""),
+        "base_url": _CFG.get("base_url", ""),
         "history": [
             {"role": m.get("role", ""), "text": (m.get("text") or "")[:4000]}
             for m in _HISTORY[-40:]
@@ -230,23 +267,45 @@ def _save_cfg(sc=None):
 def _on_setting(self, context):
     if _SYNCING:
         return
-    _CFG["provider"] = getattr(self, "lumina_ai_provider", "opencode")
+    provider = getattr(self, "lumina_ai_provider", "pollinations")
+    if provider not in _VALID_PROVIDERS:
+        provider = "pollinations"
+    _CFG["provider"] = provider
     _CFG["model"] = getattr(self, "lumina_ai_model", "")
     _CFG["key"] = getattr(self, "lumina_ai_key", "")
+    _CFG["base_url"] = getattr(self, "lumina_ai_base_url", "")
     _save_cfg(self)
+
+
+def _model_owner(model):
+    if not model:
+        return None
+    for prov, known, _label in _MODEL_PRESETS:
+        if known == model:
+            return prov
+    for prov, known in _DEFAULT_MODELS.items():
+        if known and known == model:
+            return prov
+    if model.startswith("gemini-"):
+        return "gemini"
+    return None
 
 
 def _on_provider(self, context):
     if _SYNCING:
         return
-    provider = getattr(self, "lumina_ai_provider", "opencode")
+    provider = getattr(self, "lumina_ai_provider", "pollinations")
+    if provider not in _VALID_PROVIDERS:
+        provider = "pollinations"
     default = _DEFAULT_MODELS.get(provider, "")
     model = getattr(self, "lumina_ai_model", "")
-    if not model:
+    if provider == "custom":
+        pass
+    elif not model:
         self.lumina_ai_model = default
-    elif provider == "gemini" and not model.startswith("gemini"):
-        self.lumina_ai_model = default
-    elif provider == "opencode" and model in _GEMINI_MODEL_NAMES:
+    elif model in set(_LIVE_MODELS.get(provider, [])):
+        pass
+    elif _model_owner(model) != provider:
         self.lumina_ai_model = default
     _on_setting(self, context)
 
@@ -254,13 +313,14 @@ def _on_provider(self, context):
 def _sync_scene(sc):
     global _SYNCING
     provider = _CFG.get("provider")
-    if provider not in ("opencode", "gemini"):
-        provider = "opencode"
+    if provider not in _VALID_PROVIDERS:
+        provider = "pollinations"
     _SYNCING = True
     try:
         sc.lumina_ai_provider = provider
         sc.lumina_ai_model = _CFG.get("model") or _DEFAULT_MODELS.get(provider, "")
         sc.lumina_ai_key = _CFG.get("key", "")
+        sc.lumina_ai_base_url = _CFG.get("base_url", "")
         sc.lumina_ai_status = "Listo"
     finally:
         _SYNCING = False
@@ -370,6 +430,182 @@ def _http_json(url, headers, body, timeout=240):
             if not any(s in msg.lower() for s in ("certificate", "ssl", "tls")):
                 break
     return None, str(last)
+
+
+def _http_get_json(url, headers=None, timeout=45):
+    """GET JSON with the same certificate fallback as _http_json."""
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", "LuminaAI-Blender/1.0")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    last = None
+    for unverified in (False, True):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context(unverified)) as r:
+                data = r.read()
+            return json.loads(data.decode("utf-8", "replace")), None
+        except urllib.error.HTTPError as ex:
+            try:
+                detail = ex.read(4000).decode("utf-8", "replace")
+            except Exception:
+                detail = ""
+            return None, "HTTP %s: %s" % (ex.code, detail.strip()[:3000])
+        except Exception as ex:
+            last = ex
+            msg = str(ex)
+            if not any(s in msg.lower() for s in ("certificate", "ssl", "tls")):
+                break
+    return None, str(last)
+
+
+def _chat_request(provider, key, base_url):
+    """Return (url, headers, problem) for OpenAI-compatible providers."""
+    headers = {"Content-Type": "application/json"}
+    if provider == "pollinations":
+        url = "https://text.pollinations.ai/openai/chat/completions"
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        return url, headers, None
+    if provider == "openrouter":
+        headers["Authorization"] = "Bearer " + key
+        headers["HTTP-Referer"] = "https://github.com/AssassinGhostYT/BlenderX"
+        headers["X-Title"] = "BlenderX"
+        return "https://openrouter.ai/api/v1/chat/completions", headers, None
+    if provider == "opencode":
+        headers["Authorization"] = "Bearer " + key
+        return "https://opencode.ai/inference/v1/chat/completions", headers, None
+    if provider == "custom":
+        base = (base_url or "").strip().rstrip("/")
+        if not base:
+            return "", None, "Falta la URL base (ej: https://api.openai.com/v1)"
+        if base.endswith("/chat/completions"):
+            url = base
+        else:
+            url = base + "/chat/completions"
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        return url, headers, None
+    return "", None, "Proveedor no soportado: %s" % provider
+
+
+def _models_endpoint(provider, base_url, key):
+    import urllib.parse
+
+    if provider == "gemini":
+        if not key:
+            return "", None, "Pon primero tu API key de Gemini"
+        return (
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key="
+            + urllib.parse.quote(key),
+            {},
+            None,
+        )
+    headers = {}
+    if provider == "pollinations":
+        return "https://text.pollinations.ai/models", headers, None
+    if provider == "openrouter":
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        return "https://openrouter.ai/api/v1/models", headers, None
+    if provider == "opencode":
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        return "https://opencode.ai/inference/v1/models", headers, None
+    if provider == "custom":
+        base = (base_url or "").strip().rstrip("/")
+        if not base:
+            return "", None, "Falta la URL base"
+        return base + "/models", headers, None
+    return "", None, "Proveedor no soportado"
+
+
+def _parse_models(provider, data):
+    if isinstance(data, list):
+        seq = data
+    elif isinstance(data, dict):
+        seq = data.get("data") or data.get("models") or []
+    else:
+        seq = []
+    if not isinstance(seq, list):
+        seq = []
+    ids = []
+    for entry in seq:
+        if isinstance(entry, dict):
+            name = entry.get("id") or entry.get("name") or entry.get("model") or ""
+            if not isinstance(name, str):
+                continue
+            if name.startswith("models/"):
+                name = name[7:]
+            if not name:
+                continue
+            if provider == "gemini":
+                low = name.lower()
+                if not low.startswith("gemini") or any(
+                    x in low for x in ("embedding", "image", "tts", "audio", "live", "robotics")
+                ):
+                    continue
+            if provider == "openrouter":
+                arch = entry.get("architecture")
+                mods = arch.get("output_modalities") if isinstance(arch, dict) else None
+                if isinstance(mods, list) and "text" not in mods:
+                    continue
+                price = entry.get("pricing") if isinstance(entry.get("pricing"), dict) else {}
+                free = str(price.get("prompt")) == "0" and str(price.get("completion")) == "0"
+                ids.append((name, free))
+                continue
+            ids.append(name)
+        elif isinstance(entry, str) and entry:
+            ids.append(entry)
+    if provider == "openrouter":
+        pairs = [x for x in ids if isinstance(x, tuple)]
+        pairs.sort(key=lambda t: (not t[1], t[0].lower()))
+        return [n for n, _f in pairs[:120]]
+    return sorted(set(ids), key=str.lower)[:200]
+
+
+def _fetch_models_worker(provider, base_url, key):
+    url, headers, problem = _models_endpoint(provider, base_url, key)
+    if problem:
+        _UI.put(("models", provider, None, problem))
+        return
+    data, err = _http_get_json(url, headers)
+    if err:
+        _UI.put(("models", provider, None, err))
+        return
+    ids = _parse_models(provider, data)
+    if not ids:
+        _UI.put(("models", provider, None, "La lista de modelos vino vacía"))
+        return
+    _UI.put(("models", provider, ids, None))
+
+
+def _remote_status_path():
+    home = os.environ.get("HOME") or os.path.expanduser("~")
+    return os.path.join(home, "lumina_remote_status.json")
+
+
+def _poll_remote_status(force=False):
+    global _REMOTE_STATUS, _REMOTE_STATUS_MTIME, _REMOTE_STATUS_CHECK
+    now = time.time()
+    if not force and now - _REMOTE_STATUS_CHECK < 1.0:
+        return _REMOTE_STATUS
+    _REMOTE_STATUS_CHECK = now
+    try:
+        path = _remote_status_path()
+        mtime = os.path.getmtime(path)
+        if mtime != _REMOTE_STATUS_MTIME:
+            _REMOTE_STATUS_MTIME = mtime
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                _REMOTE_STATUS = data
+    except Exception:
+        pass
+    return _REMOTE_STATUS
 
 
 # --------------------------------------------------------------------------- tools
@@ -518,8 +754,7 @@ def _run_gemini(key, model, system, user_text):
     _ui_msg("assistant", "⚠️ Demasiados pasos seguidos; detente y pídeme continuar.")
 
 
-def _run_opencode(key, model, system, user_text):
-    url = "https://opencode.ai/inference/v1/chat/completions"
+def _run_openai_compat(provider, url, headers, model, system, user_text):
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": user_text},
@@ -534,15 +769,12 @@ def _run_opencode(key, model, system, user_text):
             "messages": messages,
             "temperature": 0.2,
             "max_tokens": 8192,
+            "stream": False,
         }
         if use_tools:
             body["tools"] = _OPENAI_TOOLS
             body["tool_choice"] = "auto"
-        data, err = _http_json(
-            url,
-            {"Content-Type": "application/json", "Authorization": "Bearer " + key},
-            body,
-        )
+        data, err = _http_json(url, headers, body)
         if err:
             low = err.lower()
             last_content = messages[-1].get("content") if messages else None
@@ -567,7 +799,13 @@ def _run_opencode(key, model, system, user_text):
                     "y nada más; recibirás el resultado para continuar."
                 )
                 continue
-            _ui_msg("assistant", "⚠️ " + err)
+            msg_err = err
+            if "429" in low and ("free" in low or "usage" in low or "limit" in low):
+                msg_err += (
+                    "\n\n(Sugerencia: los modelos gratis de OpenCode Zen solo funcionan dentro de OpenCode. "
+                    "Usa Pollinations (gratis, sin key) o IA Remota con Cloudflare.)"
+                )
+            _ui_msg("assistant", "⚠️ " + msg_err)
             return
         choices = data.get("choices") or []
         if not choices:
@@ -636,14 +874,18 @@ def _run_opencode(key, model, system, user_text):
     _ui_msg("assistant", "⚠️ Demasiados pasos seguidos; detente y pídeme continuar.")
 
 
-def _worker(provider, model, key, user_text, context, history):
+def _worker(provider, model, key, base_url, user_text, context, history):
     global _BUSY
     try:
         system = _system_prompt(context, history)
         if provider == "gemini":
             _run_gemini(key, model, system, user_text)
         else:
-            _run_opencode(key, model, system, user_text)
+            url, headers, problem = _chat_request(provider, key, base_url)
+            if problem:
+                _ui_msg("assistant", "⚠️ " + problem)
+            else:
+                _run_openai_compat(provider, url, headers, model, system, user_text)
     except Exception as ex:
         _ui_msg("assistant", "⚠️ Error: %s\n%s" % (ex, traceback.format_exc(limit=4)))
     finally:
@@ -723,6 +965,31 @@ def _drain_ui():
                     sc.lumina_ai_status = "Pensando..." if _BUSY else "Listo"
             except Exception:
                 pass
+        elif kind == "models":
+            provider, ids, err = ev[1], ev[2], ev[3]
+            try:
+                sc = bpy.context.scene
+            except Exception:
+                sc = None
+            if err:
+                _MODELS_ERROR[provider] = err
+                try:
+                    if sc is not None:
+                        sc.lumina_ai_status = "Modelos: error"
+                except Exception:
+                    pass
+                _ui_msg("assistant", "⚠️ No pude cargar modelos de %s: %s" % (provider, err[:500]))
+            else:
+                _MODELS_ERROR.pop(provider, None)
+                _LIVE_MODELS[provider] = list(ids)
+                try:
+                    if sc is not None:
+                        cur = (sc.lumina_ai_model or "").strip()
+                        if cur and cur not in ids and not cur.startswith("custom"):
+                            sc.lumina_ai_model = cur
+                        sc.lumina_ai_status = "%d modelos cargados" % len(ids)
+                except Exception:
+                    pass
     if changed:
         try:
             for w in bpy.context.window_manager.windows:
@@ -733,9 +1000,20 @@ def _drain_ui():
 
 
 def _tick():
+    global _REMOTE_LAST_SIG
     try:
         _drain_jobs()
         _drain_ui()
+        st = _poll_remote_status()
+        sig = (st.get("state"), st.get("updated"), st.get("detail"))
+        if sig != _REMOTE_LAST_SIG:
+            _REMOTE_LAST_SIG = sig
+            try:
+                for w in bpy.context.window_manager.windows:
+                    for a in w.screen.areas:
+                        a.tag_redraw()
+            except Exception:
+                pass
     except Exception:
         traceback.print_exc()
     return 0.15
@@ -778,6 +1056,32 @@ def _draw_history(layout):
             col.label(text="…")
 
 
+_PROVIDER_HINTS = {
+    "pollinations": "Gratis y sin key. Si da error, consigue una key gratis en auth.pollinations.ai",
+    "opencode": "Key de OpenCode Zen (opencode.ai/auth). Los modelos -free solo van dentro de OpenCode.",
+    "gemini": "Key de Google AI Studio (aistudio.google.com/apikey)",
+    "openrouter": "Key de openrouter.ai/keys. Los modelos :free son gratis.",
+    "custom": "Cualquier API OpenAI-compatible. Ej: https://api.openai.com/v1",
+}
+
+_REMOTE_STATE_TEXT = {
+    "connected": "Conectado",
+    "connecting": "Conectando...",
+    "disconnected": "Desconectado",
+}
+
+
+def _provider_label(prov):
+    for pid, label, _hint in _PROVIDERS:
+        if pid == prov:
+            return label
+    return prov
+
+
+def _remote_host():
+    return _REMOTE_SERVER.replace("https://", "").replace("http://", "").rstrip("/")
+
+
 class LUMINA_AI_PT_panel(bpy.types.Panel):
     bl_label = "Lumina AI"
     bl_space_type = "VIEW_3D"
@@ -811,11 +1115,53 @@ class LUMINA_AI_PT_panel(bpy.types.Panel):
             box = layout.box()
             box.label(text="Ajustes de la AI", icon="SETTINGS")
             box.prop(sc, "lumina_ai_provider", text="")
+            provider = sc.lumina_ai_provider or "pollinations"
+            if provider == "custom":
+                box.prop(sc, "lumina_ai_base_url", text="URL base")
             row = box.row(align=True)
             row.prop(sc, "lumina_ai_model", text="Modelo")
             row.menu("LUMINA_AI_MT_models", text="", icon="DOWNARROW_HLT")
-            box.prop(sc, "lumina_ai_key", text="API Key")
+            row = box.row(align=True)
+            row.operator("lumina_ai.fetch_models", text="Buscar modelos", icon="VIEWZOOM")
+            if provider == "pollinations":
+                box.prop(sc, "lumina_ai_key", text="Key (opcional)")
+            elif provider == "custom":
+                box.prop(sc, "lumina_ai_key", text="Key (opcional)")
+            else:
+                box.prop(sc, "lumina_ai_key", text="API Key")
+                if not (sc.lumina_ai_key or "").strip():
+                    box.label(text="Falta la API key", icon="ERROR")
+            hint = _PROVIDER_HINTS.get(provider)
+            if hint:
+                col_hint = box.column(align=True)
+                for line in _wrap(hint, 38)[:4]:
+                    col_hint.label(text=line)
+            live = _LIVE_MODELS.get(provider)
+            err = _MODELS_ERROR.get(provider)
+            if live:
+                box.label(text="%d modelos en la lista desplegable" % len(live), icon="CHECKMARK")
+            if err:
+                for line in _wrap("Error modelos: " + err[:200], 38)[:3]:
+                    box.label(text=line, icon="ERROR")
             box.label(text="La key se guarda solo en este dispositivo.", icon="LOCKED")
+
+        st = _poll_remote_status()
+        state = str(st.get("state") or "desconectado")
+        state_text = _REMOTE_STATE_TEXT.get(state, state)
+        box = layout.box()
+        box.label(text="IA Remota (Cloudflare)", icon="INTERNET")
+        icon = "CHECKMARK" if state == "connected" else ("CANCEL" if state == "disconnected" else "INFO")
+        box.label(text="Estado: " + state_text, icon=icon)
+        box.label(text="Servidor: " + _remote_host(), icon="URL")
+        detail = st.get("detail")
+        if detail:
+            for line in _wrap(str(detail)[:160], 38)[:2]:
+                box.label(text=line)
+        row = box.row(align=True)
+        row.operator("lumina_ai.copy_remote", text="Enlace MCP").kind = "mcp"
+        row.operator("lumina_ai.copy_remote", text="Config OpenCode").kind = "opencode"
+        row = box.row(align=True)
+        row.operator("lumina_ai.copy_remote", text="Enlace API").kind = "api"
 
 
 class LUMINA_AI_OT_send(bpy.types.Operator):
@@ -834,15 +1180,25 @@ class LUMINA_AI_OT_send(bpy.types.Operator):
         if _BUSY:
             self.report({"WARNING"}, "La AI todavía está trabajando")
             return {"CANCELLED"}
+        provider = sc.lumina_ai_provider or "pollinations"
+        if provider not in _VALID_PROVIDERS:
+            provider = "pollinations"
         key = (sc.lumina_ai_key or "").strip()
-        if not key:
+        base_url = (sc.lumina_ai_base_url or "").strip()
+        if _NEEDS_KEY.get(provider, True) and not key:
             sc.lumina_ai_status = "Falta la API key"
             sc.lumina_ai_show_settings = True
             self.report({"WARNING"}, "Pega tu API key en Ajustes de la AI")
             return {"CANCELLED"}
-        provider = sc.lumina_ai_provider
+        if provider == "custom" and not base_url:
+            sc.lumina_ai_status = "Falta la URL base"
+            sc.lumina_ai_show_settings = True
+            self.report({"WARNING"}, "Escribe la URL base (ej: https://api.openai.com/v1)")
+            return {"CANCELLED"}
         model = (sc.lumina_ai_model or "").strip() or _DEFAULT_MODELS.get(provider, "")
         if not model:
+            sc.lumina_ai_status = "Falta el modelo"
+            sc.lumina_ai_show_settings = True
             self.report({"WARNING"}, "Escribe un modelo")
             return {"CANCELLED"}
 
@@ -856,10 +1212,11 @@ class LUMINA_AI_OT_send(bpy.types.Operator):
         _CFG["provider"] = provider
         _CFG["model"] = model
         _CFG["key"] = key
+        _CFG["base_url"] = base_url
         _save_cfg(sc)
         threading.Thread(
             target=_worker,
-            args=(provider, model, key, text, context_text, history_text),
+            args=(provider, model, key, base_url, text, context_text, history_text),
             name="LuminaAI-chat",
             daemon=True,
         ).start()
@@ -916,15 +1273,103 @@ class LUMINA_AI_OT_show_panel(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class LUMINA_AI_OT_fetch_models(bpy.types.Operator):
+    bl_idname = "lumina_ai.fetch_models"
+    bl_label = "Buscar modelos"
+    bl_description = "Descarga la lista actual de modelos del proveedor"
+
+    def execute(self, context):
+        sc = context.scene
+        if sc is None:
+            return {"CANCELLED"}
+        provider = sc.lumina_ai_provider or "pollinations"
+        base_url = (sc.lumina_ai_base_url or "").strip()
+        key = (sc.lumina_ai_key or "").strip()
+        if provider == "custom" and not base_url:
+            sc.lumina_ai_status = "Falta la URL base"
+            self.report({"WARNING"}, "Escribe la URL base primero")
+            return {"CANCELLED"}
+        _MODELS_ERROR.pop(provider, None)
+        sc.lumina_ai_status = "Buscando modelos..."
+        threading.Thread(
+            target=_fetch_models_worker,
+            args=(provider, base_url, key),
+            name="LuminaAI-models",
+            daemon=True,
+        ).start()
+        return {"FINISHED"}
+
+
+class LUMINA_AI_OT_copy_remote(bpy.types.Operator):
+    bl_idname = "lumina_ai.copy_remote"
+    bl_label = "Copiar enlace remoto"
+    bl_description = "Copia al portapapeles el enlace o la configuración de IA remota"
+
+    kind: StringProperty()
+
+    def execute(self, context):
+        base = _REMOTE_SERVER.rstrip("/")
+        secret = _REMOTE_SECRET
+        if self.kind == "opencode":
+            config = {
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {
+                    "blender": {
+                        "type": "remote",
+                        "url": base + "/v1/mcp/" + secret,
+                        "enabled": True,
+                    }
+                },
+            }
+            text = json.dumps(config, indent=2)
+        elif self.kind == "api":
+            text = base + "/v1/api/" + secret + "/status"
+        else:
+            text = base + "/v1/mcp/" + secret
+        try:
+            context.window_manager.clipboard = text
+        except Exception as ex:
+            self.report({"ERROR"}, "No se pudo copiar: %s" % ex)
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Copiado al portapapeles")
+        return {"FINISHED"}
+
+
 class LUMINA_AI_MT_models(bpy.types.Menu):
     bl_label = "Modelos"
 
     def draw(self, context):
         layout = self.layout
+        sc = getattr(context, "scene", None)
+        prov = getattr(sc, "lumina_ai_provider", None) if sc is not None else None
+        shown = set()
         for provider, model, label in _MODEL_PRESETS:
+            if prov and provider != prov:
+                continue
             op = layout.operator("lumina_ai.use_model", text=label)
             op.provider = provider
             op.model = model
+            shown.add(model)
+        live = _LIVE_MODELS.get(prov, []) if prov else []
+        if live:
+            layout.separator()
+            layout.label(text="En vivo (%d)" % len(live))
+            count = 0
+            for model in live:
+                if model in shown:
+                    continue
+                shown.add(model)
+                label = ("* " if model.endswith(":free") else "") + model[:58]
+                op = layout.operator("lumina_ai.use_model", text=label)
+                op.provider = prov
+                op.model = model
+                count += 1
+                if count >= 80:
+                    break
+        if prov == "custom" and not live:
+            layout.label(text="Escribe el modelo manualmente")
+        elif not shown and not live:
+            layout.label(text="Pulsa Buscar modelos")
 
 
 class LUMINA_AI_OT_use_model(bpy.types.Operator):
@@ -958,6 +1403,8 @@ _CLASSES = (
     LUMINA_AI_OT_show_settings,
     LUMINA_AI_OT_show_panel,
     LUMINA_AI_OT_use_model,
+    LUMINA_AI_OT_fetch_models,
+    LUMINA_AI_OT_copy_remote,
 )
 
 
@@ -987,16 +1434,22 @@ def register():
     )
     bpy.types.Scene.lumina_ai_provider = EnumProperty(
         name="Proveedor", items=_PROVIDERS,
-        default=_CFG.get("provider") if _CFG.get("provider") in ("opencode", "gemini") else "opencode",
+        default=_CFG.get("provider")
+        if _CFG.get("provider") in _VALID_PROVIDERS
+        else "pollinations",
         update=_on_provider, options={"SKIP_SAVE"},
     )
     bpy.types.Scene.lumina_ai_model = StringProperty(
-        name="Modelo", default=_CFG.get("model") or _DEFAULT_MODELS["opencode"],
+        name="Modelo", default=_CFG.get("model") or _DEFAULT_MODELS["pollinations"],
         update=_on_setting, options={"SKIP_SAVE"},
     )
     bpy.types.Scene.lumina_ai_key = StringProperty(
         name="API Key", subtype="PASSWORD", default=_CFG.get("key", ""),
         update=_on_setting, options={"SKIP_SAVE"},
+    )
+    bpy.types.Scene.lumina_ai_base_url = StringProperty(
+        name="URL base", description="URL del API OpenAI-compatible (ej: https://api.openai.com/v1)",
+        default=_CFG.get("base_url", ""), update=_on_setting, options={"SKIP_SAVE"},
     )
     bpy.types.Scene.lumina_ai_status = StringProperty(
         name="Estado", default="Listo", options={"SKIP_SAVE"},
@@ -1046,6 +1499,7 @@ def unregister():
         "lumina_ai_provider",
         "lumina_ai_model",
         "lumina_ai_key",
+        "lumina_ai_base_url",
         "lumina_ai_status",
         "lumina_ai_show_settings",
     ):
