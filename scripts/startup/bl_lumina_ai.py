@@ -216,7 +216,9 @@ def _save_cfg(sc=None):
         ],
     }
     try:
-        with open(_cfg_path(), "w", encoding="utf-8") as f:
+        path = _cfg_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
     except Exception:
         pass
@@ -476,9 +478,10 @@ def _run_gemini(key, model, system, user_text):
                 args = call.get("args") if isinstance(call.get("args"), dict) else {}
                 _UI.put(("status", "Ejecutando %s..." % (name or "herramienta")))
                 blocks, _is_err = _run_tool(name, args)
-                response_parts.append(
-                    {"functionResponse": {"name": name, "response": {"output": _blocks_text(blocks)}}}
-                )
+                function_response = {"name": name, "response": {"output": _blocks_text(blocks)}}
+                if call.get("id"):
+                    function_response["id"] = call["id"]
+                response_parts.append({"functionResponse": function_response})
                 for img in _images(blocks):
                     images.append(
                         {
@@ -527,6 +530,17 @@ def _run_opencode(key, model, system, user_text):
         )
         if err:
             low = err.lower()
+            last_content = messages[-1].get("content") if messages else None
+            if isinstance(last_content, list) and any(
+                isinstance(p, dict) and p.get("type") == "image_url" for p in last_content
+            ):
+                # Some models reject inline images: drop them and retry.
+                parts = [p for p in last_content if p.get("type") != "image_url"]
+                if parts:
+                    messages[-1]["content"] = parts
+                else:
+                    messages.pop()
+                continue
             if use_tools and ("tool" in low or "400" in low or "422" in low):
                 use_tools = False
                 messages[0]["content"] += (
@@ -535,13 +549,6 @@ def _run_opencode(key, model, system, user_text):
                     "{\"tool\":\"run_python\",\"args\":{\"code\":\"...\"}}``` "
                     "y nada más; recibirás el resultado para continuar."
                 )
-                continue
-            if messages and isinstance(messages[-1].get("content"), list):
-                parts = [p for p in messages[-1]["content"] if p.get("type") != "image_url"]
-                if parts:
-                    messages[-1]["content"] = parts
-                else:
-                    messages.pop()
                 continue
             _ui_msg("assistant", "⚠️ " + err)
             return
@@ -763,7 +770,6 @@ class LUMINA_AI_PT_panel(bpy.types.Panel):
         sc = context.scene
         if sc is None:
             return
-        _init_scene(sc)
         layout = self.layout
 
         row = layout.row(align=True)
@@ -804,7 +810,6 @@ class LUMINA_AI_OT_send(bpy.types.Operator):
         sc = context.scene
         if sc is None:
             return {"CANCELLED"}
-        _init_scene(sc)
         text = (sc.lumina_ai_input or "").strip()
         if not text:
             return {"CANCELLED"}
@@ -941,6 +946,16 @@ _CLASSES = (
 # --------------------------------------------------------------------------- register
 
 
+@bpy.app.handlers.persistent
+def _on_load(*_args):
+    try:
+        sc = bpy.context.scene
+        if sc is not None:
+            _init_scene(sc)
+    except Exception:
+        pass
+
+
 def register():
     global _TIMER_OK
     _load_cfg()
@@ -967,6 +982,14 @@ def register():
 
     bpy.types.VIEW3D_HT_header.append(_draw_header)
 
+    for sc in bpy.data.scenes:
+        try:
+            _init_scene(sc)
+        except Exception:
+            pass
+    if not any(getattr(h, "__name__", "") == "_on_load" for h in bpy.app.handlers.load_post):
+        bpy.app.handlers.load_post.append(_on_load)
+
     if not _TIMER_OK:
         try:
             bpy.app.timers.register(_tick, first_interval=0.25, persistent=True)
@@ -986,6 +1009,11 @@ def unregister():
         _TIMER_OK = False
     try:
         bpy.types.VIEW3D_HT_header.remove(_draw_header)
+    except Exception:
+        pass
+    try:
+        if _on_load in bpy.app.handlers.load_post:
+            bpy.app.handlers.load_post.remove(_on_load)
     except Exception:
         pass
     for cls in reversed(_CLASSES):
