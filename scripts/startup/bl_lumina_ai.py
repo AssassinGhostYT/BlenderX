@@ -1139,7 +1139,7 @@ class LUMINA_AI_PT_panel(bpy.types.Panel):
             live = _LIVE_MODELS.get(provider)
             err = _MODELS_ERROR.get(provider)
             if live:
-                box.label(text="%d modelos en la lista desplegable" % len(live), icon="CHECKMARK")
+                box.label(text="%d modelos cargados" % len(live), icon="CHECKMARK")
             if err:
                 for line in _wrap("Error modelos: " + err[:200], 38)[:3]:
                     box.label(text=line, icon="ERROR")
@@ -1152,16 +1152,18 @@ class LUMINA_AI_PT_panel(bpy.types.Panel):
         box.label(text="IA Remota (Cloudflare)", icon="INTERNET")
         icon = "CHECKMARK" if state == "connected" else ("CANCEL" if state == "disconnected" else "INFO")
         box.label(text="Estado: " + state_text, icon=icon)
-        box.label(text="Servidor: " + _remote_host(), icon="URL")
+        box.label(text="Servidor:", icon="URL")
+        for line in _wrap(_remote_host(), 38):
+            box.label(text=line)
         detail = st.get("detail")
         if detail:
             for line in _wrap(str(detail)[:160], 38)[:2]:
                 box.label(text=line)
         row = box.row(align=True)
         row.operator("lumina_ai.copy_remote", text="Enlace MCP").kind = "mcp"
-        row.operator("lumina_ai.copy_remote", text="Config OpenCode").kind = "opencode"
-        row = box.row(align=True)
         row.operator("lumina_ai.copy_remote", text="Enlace API").kind = "api"
+        row = box.row(align=True)
+        row.operator("lumina_ai.copy_remote", text="Config OpenCode").kind = "opencode"
 
 
 class LUMINA_AI_OT_send(bpy.types.Operator):
