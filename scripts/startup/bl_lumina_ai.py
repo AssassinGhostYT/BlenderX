@@ -1,0 +1,989 @@
+# SPDX-FileCopyrightText: 2026 BlenderX / AssassinGhostYT
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Lumina AI: chat panel inside Blender with full control of the app.
+
+The panel lives in the 3D Viewport sidebar (Item tab, "Lumina AI" panel). It talks
+directly to an LLM (OpenCode Zen or Google Gemini) using the API key the user
+pastes once, and executes the model's tool calls on Blender's main thread.
+
+Tools exposed to the model:
+  * run_python(code)   -- arbitrary Python with bpy (scene, files, render, ...)
+  * screenshot()       -- renders the active scene and returns a PNG to the model
+
+The heavy lifting (dispatch, stdout capture, render) is reused from
+``bl_android_ai.py`` so the in-app chat and the remote Lumina/Nebulon bridge
+behave the same.
+"""
+
+import json
+import os
+import queue
+import re
+import ssl
+import threading
+import traceback
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, StringProperty
+
+_CFG_NAME = "lumina_ai.json"
+_HISTORY = []
+_MAX_HISTORY = 80
+_BUSY = False
+_CANCEL = threading.Event()
+_JOBS = queue.Queue()
+_UI = queue.Queue()
+_CFG = {}
+_TIMER_OK = False
+
+_DEFAULT_MODELS = {
+    "opencode": "deepseek-v4.1-flash-free",
+    "gemini": "gemini-2.5-flash",
+}
+
+_PROVIDERS = [
+    ("opencode", "OpenCode Zen", "API key de OpenCode Zen"),
+    ("gemini", "Google Gemini", "API key de Google AI Studio"),
+]
+
+_MODEL_PRESETS = [
+    ("opencode", "deepseek-v4.1-flash-free", "OpenCode · DeepSeek V4.1 Flash Free"),
+    ("opencode", "glm-5.3-flash-free", "OpenCode · GLM-5.3 Flash Free"),
+    ("opencode", "mimo-v2.6-flash-free", "OpenCode · MiMo-V2.6 Flash Free"),
+    ("opencode", "nemotron-3-ultra-free", "OpenCode · Nemotron 3 Ultra Free"),
+    ("opencode", "qwen3.8-flash", "OpenCode · Qwen3.8 Flash"),
+    ("opencode", "gemini-3.5-flash-lite", "OpenCode · Gemini 3.5 Flash Lite"),
+    ("opencode", "deepseek-v4.1-flash", "OpenCode · DeepSeek V4.1 Flash"),
+    ("gemini", "gemini-2.5-flash", "Gemini 2.5 Flash"),
+    ("gemini", "gemini-2.5-pro", "Gemini 2.5 Pro"),
+    ("gemini", "gemini-2.5-flash-lite", "Gemini 2.5 Flash Lite"),
+    ("gemini", "gemini-2.0-flash", "Gemini 2.0 Flash"),
+]
+
+_SYSTEM_HEAD = """Eres Lumina AI, un agente experto dentro de Blender (Blender 5.3 en Android).
+Trabajas directamente sobre el archivo .blend abierto y tienes control TOTAL de Blender.
+
+REGLA DE IDIOMA: responde siempre en español, salvo que el usuario pida otro idioma.
+Sé breve: explica en 1-3 frases lo que hiciste; no pegues bloques de código enormes.
+
+HERRAMIENTAS DISPONIBLES (úsalas para actuar, no describas lo que harías):
+1. run_python: ejecuta código Python con bpy en el hilo principal de Blender.
+   Dentro del código tienes: bpy, scene, obj, math, os, json.
+   Puedes crear/mover/rotar/escalar/colorear/duplicar/borrar/renombrar objetos,
+   materiales, luces, cámaras, escenas, animación, renderizar, guardar el .blend,
+   y leer/escribir archivos con os/open(). Imprime con print() lo que necesites ver.
+2. screenshot: renderiza la escena activa a PNG y te devuelve la imagen para verla.
+   Úsala para comprobar visualmente el resultado.
+
+REGLAS:
+- Antes de cambiar algo complejo, inspecciona la escena con print() si hace falta.
+- Para CUALQUIER acción usa run_python; no inventes resultados.
+- Si un comando falla, lee el error y corrige el código.
+- Los archivos del proyecto suelen estar en /sdcard/Download o junto al .blend.
+- Para guardar: bpy.ops.wm.save_mainfile() o bpy.ops.wm.save_as_mainfile(filepath=...).
+- Si no puedes usar herramientas nativas, responde EXACTAMENTE con un bloque:
+  ```json
+  {"tool":"run_python","args":{"code":"print('hola')"}}
+  ```
+  y nada más; el resultado se te devolverá para continuar.
+"""
+
+_GEMINI_TOOLS = [
+    {
+        "name": "run_python",
+        "description": (
+            "Ejecuta código Python en Blender con bpy en el hilo principal. "
+            "Úsalo para inspeccionar o modificar la escena, materiales, luces, "
+            "cámaras, archivos, render y guardar. Imprime resultados con print()."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "code": {
+                    "type": "STRING",
+                    "description": "Código Python completo a ejecutar con bpy disponible.",
+                }
+            },
+            "required": ["code"],
+        },
+    },
+    {
+        "name": "screenshot",
+        "description": (
+            "Renderiza la escena activa desde su cámara a un PNG pequeño y devuelve "
+            "la imagen para ver el resultado actual."
+        ),
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "max_width": {
+                    "type": "INTEGER",
+                    "description": "Ancho máximo en píxeles (128-720, por defecto 512).",
+                }
+            },
+        },
+    },
+]
+
+_OPENAI_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_python",
+            "description": (
+                "Ejecuta código Python en Blender con bpy en el hilo principal. "
+                "Úsalo para inspeccionar o modificar la escena, materiales, luces, "
+                "cámaras, archivos, render y guardar. Imprime resultados con print()."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Código Python completo a ejecutar con bpy disponible.",
+                    }
+                },
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "screenshot",
+            "description": (
+                "Renderiza la escena activa desde su cámara a un PNG pequeño y devuelve "
+                "la imagen para ver el resultado actual."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "max_width": {
+                        "type": "integer",
+                        "description": "Ancho máximo en píxeles (128-720, por defecto 512).",
+                    }
+                },
+            },
+        },
+    },
+]
+
+
+# --------------------------------------------------------------------------- settings
+
+
+def _cfg_path():
+    try:
+        base = bpy.utils.user_resource("CONFIG")
+    except Exception:
+        base = os.path.expanduser("~")
+    return os.path.join(base, _CFG_NAME)
+
+
+def _load_cfg():
+    global _HISTORY
+    path = _cfg_path()
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            _CFG.update({k: data.get(k) for k in ("provider", "model", "key") if data.get(k) is not None})
+            hist = data.get("history")
+            if isinstance(hist, list):
+                _HISTORY = [
+                    {"role": str(m.get("role", "assistant")), "text": str(m.get("text", ""))}
+                    for m in hist[-_MAX_HISTORY:]
+                    if isinstance(m, dict)
+                ]
+    except Exception:
+        pass
+
+
+def _save_cfg(sc=None):
+    data = {
+        "provider": _CFG.get("provider", "opencode"),
+        "model": _CFG.get("model", _DEFAULT_MODELS["opencode"]),
+        "key": _CFG.get("key", ""),
+        "history": [
+            {"role": m.get("role", ""), "text": (m.get("text") or "")[:4000]}
+            for m in _HISTORY[-40:]
+        ],
+    }
+    try:
+        with open(_cfg_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def _on_setting(self, context):
+    _CFG["provider"] = getattr(self, "lumina_ai_provider", "opencode")
+    _CFG["model"] = getattr(self, "lumina_ai_model", "")
+    _CFG["key"] = getattr(self, "lumina_ai_key", "")
+    _save_cfg(self)
+
+
+def _on_provider(self, context):
+    provider = getattr(self, "lumina_ai_provider", "opencode")
+    default = _DEFAULT_MODELS.get(provider, "")
+    model = getattr(self, "lumina_ai_model", "")
+    if not model or model in _DEFAULT_MODELS.values():
+        self.lumina_ai_model = default
+    _on_setting(self, context)
+
+
+def _init_scene(sc):
+    if sc.get("_lumina_ai_init"):
+        return
+    sc["_lumina_ai_init"] = 1
+    sc.lumina_ai_provider = _CFG.get("provider", "opencode")
+    sc.lumina_ai_model = _CFG.get("model", _DEFAULT_MODELS.get(sc.lumina_ai_provider, ""))
+    sc.lumina_ai_key = _CFG.get("key", "")
+    sc.lumina_ai_input = ""
+    sc.lumina_ai_status = "Listo"
+
+
+# --------------------------------------------------------------------------- context
+
+
+def _scene_context():
+    """Small textual snapshot of the current file/scene, built on the main thread."""
+    try:
+        import bpy as _bpy
+        sc = _bpy.context.scene
+        if sc is None:
+            return "Sin escena activa."
+        lines = []
+        lines.append("Blender %s | plataforma: %s" % (_bpy.app.version_string, _bpy.app.platform))
+        path = getattr(_bpy.data, "filepath", "") or "(sin guardar)"
+        lines.append("Archivo .blend: %s" % path)
+        lines.append("Escena: %s | motor: %s | frame %s" % (sc.name, sc.render.engine, sc.frame_current))
+        lines.append("Resolución: %dx%d" % (sc.render.resolution_x, sc.render.resolution_y))
+        objs = list(sc.objects)
+        lines.append("Objetos (%d):" % len(objs))
+        for o in objs[:50]:
+            try:
+                loc = tuple(round(v, 3) for v in o.location)
+                rot = tuple(round(v, 1) for v in o.rotation_euler)
+                lines.append(" - %s (%s) loc=%s rot=%s" % (o.name, o.type, loc, rot))
+            except Exception:
+                lines.append(" - %s (%s)" % (o.name, getattr(o, "type", "?")))
+        if len(objs) > 50:
+            lines.append(" ... y %d más" % (len(objs) - 50))
+        sel = list(getattr(_bpy.context, "selected_objects", []) or [])
+        if sel:
+            lines.append("Seleccionados: %s" % ", ".join(o.name for o in sel[:20]))
+        for folder in ("/sdcard/Download", "/sdcard/Documents"):
+            if os.path.isdir(folder):
+                lines.append("Carpeta accesible: %s" % folder)
+        return "\n".join(lines)
+    except Exception as ex:
+        return "Contexto no disponible: %s" % ex
+
+
+def _recent_history(limit=8):
+    items = _HISTORY[-limit:]
+    if not items:
+        return "(sin mensajes anteriores)"
+    out = []
+    for m in items:
+        role = "Tú" if m.get("role") == "user" else "AI"
+        text = (m.get("text") or "").strip()
+        if len(text) > 1200:
+            text = text[:1200] + "…"
+        out.append("%s: %s" % (role, text))
+    return "\n".join(out)
+
+
+def _system_prompt(context, history):
+    return (
+        _SYSTEM_HEAD
+        + "\nCONTEXTO ACTUAL DE BLENDER:\n"
+        + context
+        + "\n\nCONVERSACIÓN RECIENTE:\n"
+        + history
+    )
+
+
+# --------------------------------------------------------------------------- LLM transport
+
+
+def _ssl_context(unverified=False):
+    if unverified:
+        return ssl._create_unverified_context()
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def _http_json(url, headers, body, timeout=180):
+    """POST JSON and return (dict, error_string). Uses only the stdlib."""
+    import urllib.error
+    import urllib.request
+
+    raw = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=raw, method="POST")
+    for k, v in headers.items():
+        req.add_header(k, v)
+    last = None
+    for unverified in (False, True):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_ssl_context(unverified)) as r:
+                data = r.read()
+            return json.loads(data.decode("utf-8", "replace")), None
+        except urllib.error.HTTPError as ex:
+            try:
+                detail = ex.read(4000).decode("utf-8", "replace")
+            except Exception:
+                detail = ""
+            return None, "HTTP %s: %s" % (ex.code, detail.strip()[:3000])
+        except Exception as ex:
+            last = ex
+            msg = str(ex)
+            if not any(s in msg.lower() for s in ("certificate", "ssl", "tls")):
+                break
+    return None, str(last)
+
+
+# --------------------------------------------------------------------------- tools
+
+
+def _run_tool(name, args):
+    """Ask the main thread to execute a tool and wait for the result."""
+    ev = threading.Event()
+    box = {}
+    _JOBS.put((str(name or ""), dict(args or {}), ev, box))
+    if not ev.wait(300):
+        return ([{"type": "text", "text": "Tiempo de espera agotado ejecutando %s" % name}], True)
+    return box.get("resp", ([{"type": "text", "text": "Sin respuesta de Blender"}], True))
+
+
+def _blocks_text(blocks):
+    texts = []
+    for b in blocks or []:
+        if isinstance(b, dict) and b.get("type") == "text":
+            texts.append(str(b.get("text") or ""))
+    text = "\n".join(t for t in texts if t).strip()
+    if len(text) > 24000:
+        text = text[:24000] + "\n...[recortado]"
+    return text or "(sin salida; usa print(...) para ver datos)"
+
+
+def _images(blocks):
+    out = []
+    for b in blocks or []:
+        if isinstance(b, dict) and b.get("type") == "image" and b.get("data"):
+            out.append(b)
+    return out
+
+
+_ACTION_RE = re.compile(r"```(?:json)?\s*", re.I)
+
+
+def _parse_action(text):
+    if not text:
+        return None
+    decoder = json.JSONDecoder()
+    candidates = []
+    for m in _ACTION_RE.finditer(text):
+        chunk = text[m.end():].lstrip()
+        try:
+            obj, _end = decoder.raw_decode(chunk)
+        except Exception:
+            continue
+        candidates.append(obj)
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            candidates.append(json.loads(stripped))
+        except Exception:
+            pass
+    if not candidates:
+        for i, ch in enumerate(text):
+            if ch == "{":
+                try:
+                    obj, _end = decoder.raw_decode(text[i:])
+                except Exception:
+                    continue
+                candidates.append(obj)
+                break
+    for obj in candidates:
+        if isinstance(obj, dict) and obj.get("tool") in ("run_python", "screenshot"):
+            args = obj.get("args")
+            return str(obj["tool"]), args if isinstance(args, dict) else {}
+    return None
+
+
+# --------------------------------------------------------------------------- workers
+
+
+def _ui_msg(role, text):
+    _UI.put(("msg", role, str(text)))
+
+
+def _run_gemini(key, model, system, user_text):
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s"
+        % (model, key)
+    )
+    contents = [{"role": "user", "parts": [{"text": user_text}]}]
+    for _step in range(12):
+        if _CANCEL.is_set():
+            _ui_msg("assistant", "Cancelado.")
+            return
+        body = {
+            "systemInstruction": {"parts": [{"text": system}]},
+            "contents": contents,
+            "tools": [{"functionDeclarations": _GEMINI_TOOLS}],
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 8192},
+        }
+        data, err = _http_json(url, {"Content-Type": "application/json"}, body)
+        if err:
+            # Some models reject inline images: drop them and retry once.
+            if contents and contents[-1].get("role") == "user" and any(
+                isinstance(p, dict) and "inlineData" in p for p in contents[-1].get("parts", [])
+            ):
+                contents[-1]["parts"] = [
+                    p for p in contents[-1]["parts"] if not (isinstance(p, dict) and "inlineData" in p)
+                ]
+                continue
+            _ui_msg("assistant", "⚠️ " + err)
+            return
+        if not data.get("candidates"):
+            feedback = data.get("promptFeedback") or {}
+            _ui_msg("assistant", "⚠️ Respuesta vacía o bloqueada: %s" % json.dumps(feedback)[:600])
+            return
+        cand = data["candidates"][0]
+        parts = (cand.get("content") or {}).get("parts") or []
+        calls = [p["functionCall"] for p in parts if isinstance(p, dict) and p.get("functionCall")]
+        texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+        if calls:
+            contents.append({"role": "model", "parts": parts})
+            response_parts = []
+            images = []
+            for call in calls:
+                name = call.get("name") or ""
+                args = call.get("args") if isinstance(call.get("args"), dict) else {}
+                _UI.put(("status", "Ejecutando %s..." % (name or "herramienta")))
+                blocks, _is_err = _run_tool(name, args)
+                response_parts.append(
+                    {"functionResponse": {"name": name, "response": {"output": _blocks_text(blocks)}}}
+                )
+                for img in _images(blocks):
+                    images.append(
+                        {
+                            "inlineData": {
+                                "mimeType": img.get("mimeType") or "image/png",
+                                "data": img.get("data") or "",
+                            }
+                        }
+                    )
+            contents.append({"role": "user", "parts": response_parts + images})
+            continue
+        final = "".join(texts).strip()
+        if final:
+            _ui_msg("assistant", final)
+        else:
+            reason = cand.get("finishReason") or "desconocido"
+            _ui_msg("assistant", "⚠️ La AI no devolvió texto (motivo: %s)." % reason)
+        return
+    _ui_msg("assistant", "⚠️ Demasiados pasos seguidos; detente y pídeme continuar.")
+
+
+def _run_opencode(key, model, system, user_text):
+    url = "https://opencode.ai/inference/v1/chat/completions"
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user_text},
+    ]
+    use_tools = True
+    for _step in range(14):
+        if _CANCEL.is_set():
+            _ui_msg("assistant", "Cancelado.")
+            return
+        body = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.2,
+            "max_tokens": 8192,
+        }
+        if use_tools:
+            body["tools"] = _OPENAI_TOOLS
+            body["tool_choice"] = "auto"
+        data, err = _http_json(
+            url,
+            {"Content-Type": "application/json", "Authorization": "Bearer " + key},
+            body,
+        )
+        if err:
+            low = err.lower()
+            if use_tools and ("tool" in low or "400" in low or "422" in low):
+                use_tools = False
+                continue
+            if messages and isinstance(messages[-1].get("content"), list):
+                parts = [p for p in messages[-1]["content"] if p.get("type") != "image_url"]
+                if parts:
+                    messages[-1]["content"] = parts
+                else:
+                    messages.pop()
+                continue
+            _ui_msg("assistant", "⚠️ " + err)
+            return
+        choices = data.get("choices") or []
+        if not choices:
+            _ui_msg("assistant", "⚠️ Respuesta vacía: %s" % json.dumps(data)[:600])
+            return
+        msg = choices[0].get("message") or {}
+        content = (msg.get("content") or "").strip()
+        tool_calls = msg.get("tool_calls") or []
+        if tool_calls:
+            messages.append(
+                {"role": "assistant", "content": content or None, "tool_calls": tool_calls}
+            )
+            images = []
+            for tc in tool_calls:
+                fn = tc.get("function") or {}
+                name = fn.get("name") or ""
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except Exception:
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                _UI.put(("status", "Ejecutando %s..." % (name or "herramienta")))
+                blocks, _is_err = _run_tool(name, args)
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id") or "",
+                        "content": _blocks_text(blocks),
+                    }
+                )
+                images.extend(_images(blocks))
+            if images:
+                parts = [{"type": "text", "text": "Captura actual de Blender:"}]
+                for img in images:
+                    parts.append(
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:%s;base64,%s"
+                                % (img.get("mimeType") or "image/png", img.get("data") or "")
+                            },
+                        }
+                    )
+                messages.append({"role": "user", "content": parts})
+            continue
+        if content:
+            action = _parse_action(content)
+            if action:
+                name, args = action
+                _UI.put(("status", "Ejecutando %s..." % name))
+                blocks, _is_err = _run_tool(name, args)
+                messages.append({"role": "assistant", "content": content})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Resultado de %s:\n%s" % (name, _blocks_text(blocks)),
+                    }
+                )
+                continue
+            _ui_msg("assistant", content)
+        else:
+            _ui_msg("assistant", "⚠️ La AI no devolvió texto.")
+        return
+    _ui_msg("assistant", "⚠️ Demasiados pasos seguidos; detente y pídeme continuar.")
+
+
+def _worker(provider, model, key, user_text, context, history):
+    global _BUSY
+    try:
+        system = _system_prompt(context, history)
+        if provider == "gemini":
+            _run_gemini(key, model, system, user_text)
+        else:
+            _run_opencode(key, model, system, user_text)
+    except Exception as ex:
+        _ui_msg("assistant", "⚠️ Error: %s\n%s" % (ex, traceback.format_exc(limit=4)))
+    finally:
+        _UI.put(("busy", False))
+
+
+# --------------------------------------------------------------------------- main-thread pump
+
+
+def _drain_jobs():
+    try:
+        import bl_android_ai as ai
+    except Exception:
+        ai = None
+    for _ in range(4):
+        try:
+            name, args, ev, box = _JOBS.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            if ai is None:
+                raise RuntimeError("el módulo bl_android_ai no está disponible")
+            if name == "run_python":
+                code = str(args.get("code") or "")
+                if not code.strip():
+                    raise ValueError("code vacío")
+                out = ai._exec_python(code)
+                box["resp"] = ([{"type": "text", "text": out or "(sin salida; usa print(...))"}], False)
+            elif name == "screenshot":
+                box["resp"] = ai._dispatch("screenshot", args)
+            else:
+                box["resp"] = (
+                    [{"type": "text", "text": "Herramienta desconocida: %s" % name}],
+                    True,
+                )
+        except Exception as ex:
+            box["resp"] = (
+                [{"type": "text", "text": "Error: %s\n%s" % (ex, traceback.format_exc(limit=4))}],
+                True,
+            )
+        ev.set()
+
+
+def _drain_ui():
+    global _BUSY
+    changed = False
+    while True:
+        try:
+            ev = _UI.get_nowait()
+        except queue.Empty:
+            break
+        changed = True
+        kind = ev[0]
+        if kind == "msg":
+            _HISTORY.append({"role": ev[1], "text": ev[2]})
+            if len(_HISTORY) > _MAX_HISTORY:
+                del _HISTORY[: len(_HISTORY) - _MAX_HISTORY]
+            try:
+                sc = bpy.context.scene
+                if sc is not None:
+                    sc.lumina_ai_status = "Listo"
+            except Exception:
+                pass
+        elif kind == "status":
+            try:
+                sc = bpy.context.scene
+                if sc is not None:
+                    sc.lumina_ai_status = str(ev[1])
+            except Exception:
+                pass
+        elif kind == "busy":
+            _BUSY = bool(ev[1])
+            try:
+                sc = bpy.context.scene
+                if sc is not None:
+                    sc.lumina_ai_status = "Pensando..." if _BUSY else "Listo"
+            except Exception:
+                pass
+    if changed:
+        for w in bpy.context.window_manager.windows:
+            for a in w.screen.areas:
+                a.tag_redraw()
+
+
+def _tick():
+    try:
+        _drain_jobs()
+        _drain_ui()
+    except Exception:
+        traceback.print_exc()
+    return 0.15
+
+
+# --------------------------------------------------------------------------- UI
+
+
+def _wrap(text, width=46):
+    lines = []
+    for para in str(text).splitlines() or [""]:
+        para = para.rstrip()
+        while len(para) > width:
+            cut = para.rfind(" ", 0, width)
+            if cut < width // 2:
+                cut = width
+            lines.append(para[:cut])
+            para = para[cut:].lstrip()
+        lines.append(para)
+    return lines
+
+
+def _draw_history(layout):
+    items = _HISTORY[-8:]
+    if not items:
+        layout.label(text="Pregúntame lo que quieras: crear objetos,", icon="INFO")
+        layout.label(text="mover, colorear, renderizar, editar archivos…")
+        return
+    for msg in items:
+        role = msg.get("role")
+        text = (msg.get("text") or "").strip()
+        if len(text) > 420:
+            text = text[:420] + " …"
+        prefix = "Tú: " if role == "user" else "AI: "
+        lines = _wrap(prefix + text, 46)
+        col = layout.column(align=True)
+        for line in lines[:10]:
+            col.label(text=line)
+        if len(lines) > 10:
+            col.label(text="…")
+
+
+class LUMINA_AI_PT_panel(bpy.types.Panel):
+    bl_label = "Lumina AI"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Item"
+
+    def draw(self, context):
+        sc = context.scene
+        if sc is None:
+            return
+        _init_scene(sc)
+        layout = self.layout
+
+        row = layout.row(align=True)
+        row.label(text="Estado: " + (sc.lumina_ai_status or "Listo"))
+        row.operator("lumina_ai.clear", text="", icon="TRASH")
+
+        box = layout.box()
+        _draw_history(box)
+
+        col = layout.column(align=True)
+        col.prop(sc, "lumina_ai_input", text="")
+        row = col.row(align=True)
+        row.scale_y = 1.4
+        if _BUSY:
+            row.operator("lumina_ai.stop", text="Detener", icon="CANCEL")
+        else:
+            row.operator("lumina_ai.send", text="Enviar", icon="PLAY")
+        row.operator("lumina_ai.show_settings", text="", icon="PREFERENCES")
+
+        if sc.lumina_ai_show_settings:
+            box = layout.box()
+            box.label(text="Ajustes de la AI", icon="SETTINGS")
+            box.prop(sc, "lumina_ai_provider", text="")
+            row = box.row(align=True)
+            row.prop(sc, "lumina_ai_model", text="Modelo")
+            row.menu("LUMINA_AI_MT_models", text="", icon="DOWNARROW_HLT")
+            box.prop(sc, "lumina_ai_key", text="API Key")
+            box.label(text="La key se guarda solo en este dispositivo.", icon="LOCKED")
+
+
+class LUMINA_AI_OT_send(bpy.types.Operator):
+    bl_idname = "lumina_ai.send"
+    bl_label = "Enviar a Lumina AI"
+    bl_description = "Envía el mensaje a la AI y ejecuta sus acciones en Blender"
+
+    def execute(self, context):
+        global _BUSY
+        sc = context.scene
+        if sc is None:
+            return {"CANCELLED"}
+        _init_scene(sc)
+        text = (sc.lumina_ai_input or "").strip()
+        if not text:
+            return {"CANCELLED"}
+        if _BUSY:
+            self.report({"WARNING"}, "La AI todavía está trabajando")
+            return {"CANCELLED"}
+        key = (sc.lumina_ai_key or "").strip()
+        if not key:
+            sc.lumina_ai_status = "Falta la API key"
+            sc.lumina_ai_show_settings = True
+            self.report({"WARNING"}, "Pega tu API key en Ajustes de la AI")
+            return {"CANCELLED"}
+        provider = sc.lumina_ai_provider
+        model = (sc.lumina_ai_model or "").strip() or _DEFAULT_MODELS.get(provider, "")
+        if not model:
+            self.report({"WARNING"}, "Escribe un modelo")
+            return {"CANCELLED"}
+
+        context_text = _scene_context()
+        history_text = _recent_history()
+        sc.lumina_ai_input = ""
+        sc.lumina_ai_status = "Pensando..."
+        _HISTORY.append({"role": "user", "text": text})
+        _CANCEL.clear()
+        _BUSY = True
+        _CFG["provider"] = provider
+        _CFG["model"] = model
+        _CFG["key"] = key
+        _save_cfg(sc)
+        threading.Thread(
+            target=_worker,
+            args=(provider, model, key, text, context_text, history_text),
+            name="LuminaAI-chat",
+            daemon=True,
+        ).start()
+        return {"FINISHED"}
+
+
+class LUMINA_AI_OT_stop(bpy.types.Operator):
+    bl_idname = "lumina_ai.stop"
+    bl_label = "Detener"
+    bl_description = "Pide a la AI que se detenga tras el paso actual"
+
+    def execute(self, context):
+        _CANCEL.set()
+        context.scene.lumina_ai_status = "Deteniendo..."
+        return {"FINISHED"}
+
+
+class LUMINA_AI_OT_clear(bpy.types.Operator):
+    bl_idname = "lumina_ai.clear"
+    bl_label = "Limpiar chat"
+    bl_description = "Borra el historial de la conversación"
+
+    def execute(self, context):
+        global _HISTORY
+        _HISTORY = []
+        context.scene.lumina_ai_status = "Listo"
+        _save_cfg(context.scene)
+        return {"FINISHED"}
+
+
+class LUMINA_AI_OT_show_settings(bpy.types.Operator):
+    bl_idname = "lumina_ai.show_settings"
+    bl_label = "Ajustes"
+    bl_description = "Mostrar u ocultar los ajustes de la AI"
+
+    def execute(self, context):
+        sc = context.scene
+        sc.lumina_ai_show_settings = not sc.lumina_ai_show_settings
+        return {"FINISHED"}
+
+
+class LUMINA_AI_OT_show_panel(bpy.types.Operator):
+    bl_idname = "lumina_ai.show_panel"
+    bl_label = "Abrir Lumina AI"
+    bl_description = "Abre la barra lateral de Lumina AI"
+
+    def execute(self, context):
+        space = getattr(context, "space_data", None)
+        try:
+            if space is not None and hasattr(space, "show_region_ui"):
+                space.show_region_ui = True
+        except Exception:
+            pass
+        return {"FINISHED"}
+
+
+class LUMINA_AI_MT_models(bpy.types.Menu):
+    bl_label = "Modelos"
+
+    def draw(self, context):
+        layout = self.layout
+        for provider, model, label in _MODEL_PRESETS:
+            op = layout.operator("lumina_ai.use_model", text=label)
+            op.provider = provider
+            op.model = model
+
+
+class LUMINA_AI_OT_use_model(bpy.types.Operator):
+    bl_idname = "lumina_ai.use_model"
+    bl_label = "Usar modelo"
+    bl_description = "Cambia el proveedor y el modelo de la AI"
+
+    provider: StringProperty()
+    model: StringProperty()
+
+    def execute(self, context):
+        sc = context.scene
+        if sc is None:
+            return {"CANCELLED"}
+        sc.lumina_ai_provider = self.provider
+        sc.lumina_ai_model = self.model
+        _save_cfg(sc)
+        return {"FINISHED"}
+
+
+def _draw_header(self, context):
+    self.layout.operator("lumina_ai.show_panel", text="AI", icon="LIGHT")
+
+
+_CLASSES = (
+    LUMINA_AI_PT_panel,
+    LUMINA_AI_MT_models,
+    LUMINA_AI_OT_send,
+    LUMINA_AI_OT_stop,
+    LUMINA_AI_OT_clear,
+    LUMINA_AI_OT_show_settings,
+    LUMINA_AI_OT_show_panel,
+    LUMINA_AI_OT_use_model,
+)
+
+
+# --------------------------------------------------------------------------- register
+
+
+def register():
+    global _TIMER_OK
+    _load_cfg()
+
+    for cls in _CLASSES:
+        bpy.utils.register_class(cls)
+
+    bpy.types.Scene.lumina_ai_input = StringProperty(
+        name="Mensaje", description="Escribe aquí lo que quieres que haga la AI", default=""
+    )
+    bpy.types.Scene.lumina_ai_provider = EnumProperty(
+        name="Proveedor", items=_PROVIDERS, default=_CFG.get("provider", "opencode"),
+        update=_on_provider,
+    )
+    bpy.types.Scene.lumina_ai_model = StringProperty(
+        name="Modelo", default=_CFG.get("model", _DEFAULT_MODELS["opencode"]), update=_on_setting
+    )
+    bpy.types.Scene.lumina_ai_key = StringProperty(
+        name="API Key", subtype="PASSWORD", default=_CFG.get("key", ""), update=_on_setting
+    )
+    bpy.types.Scene.lumina_ai_status = StringProperty(name="Estado", default="Listo")
+    bpy.types.Scene.lumina_ai_show_settings = BoolProperty(name="Ajustes", default=True)
+
+    bpy.types.VIEW3D_HT_header.append(_draw_header)
+
+    if not _TIMER_OK:
+        try:
+            bpy.app.timers.register(_tick, first_interval=0.25, persistent=True)
+            _TIMER_OK = True
+        except Exception:
+            traceback.print_exc()
+
+
+def unregister():
+    global _TIMER_OK
+    _CANCEL.set()
+    if _TIMER_OK:
+        try:
+            bpy.app.timers.unregister(_tick)
+        except Exception:
+            pass
+        _TIMER_OK = False
+    try:
+        bpy.types.VIEW3D_HT_header.remove(_draw_header)
+    except Exception:
+        pass
+    for cls in reversed(_CLASSES):
+        try:
+            bpy.utils.unregister_class(cls)
+        except Exception:
+            pass
+    for name in (
+        "lumina_ai_input",
+        "lumina_ai_provider",
+        "lumina_ai_model",
+        "lumina_ai_key",
+        "lumina_ai_status",
+        "lumina_ai_show_settings",
+    ):
+        try:
+            delattr(bpy.types.Scene, name)
+        except Exception:
+            pass
