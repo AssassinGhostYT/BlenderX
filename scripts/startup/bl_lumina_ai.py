@@ -999,11 +999,39 @@ def _drain_ui():
             pass
 
 
+def _ensure_ui_hooks():
+    if _UI_HOOKS:
+        return
+    menus = getattr(bpy.types, "VIEW3D_MT_editor_menus", None)
+    if menus is not None:
+        try:
+            menus.prepend(_draw_header)
+            _UI_HOOKS.append((menus, _draw_header))
+        except Exception:
+            traceback.print_exc()
+    if not _UI_HOOKS:
+        header = getattr(bpy.types, "VIEW3D_HT_header", None)
+        if header is not None:
+            try:
+                header.append(_draw_header)
+                _UI_HOOKS.append((header, _draw_header))
+            except Exception:
+                traceback.print_exc()
+    view_menu = getattr(bpy.types, "VIEW3D_MT_view", None)
+    if view_menu is not None:
+        try:
+            view_menu.append(_draw_view_menu)
+            _UI_HOOKS.append((view_menu, _draw_view_menu))
+        except Exception:
+            traceback.print_exc()
+
+
 def _tick():
     global _REMOTE_LAST_SIG
     try:
         _drain_jobs()
         _drain_ui()
+        _ensure_ui_hooks()
         st = _poll_remote_status()
         sig = (st.get("state"), st.get("updated"), st.get("detail"))
         if sig != _REMOTE_LAST_SIG:
@@ -1392,8 +1420,17 @@ class LUMINA_AI_OT_use_model(bpy.types.Operator):
         return {"FINISHED"}
 
 
+_UI_HOOKS = []
+
+
 def _draw_header(self, context):
     self.layout.operator("lumina_ai.show_panel", text="AI", icon="LIGHT")
+
+
+def _draw_view_menu(self, context):
+    layout = self.layout
+    layout.separator()
+    layout.operator("lumina_ai.show_panel", text="Lumina AI", icon="LIGHT")
 
 
 _CLASSES = (
@@ -1460,8 +1497,8 @@ def register():
         name="Ajustes", default=True, options={"SKIP_SAVE"},
     )
 
-    bpy.types.VIEW3D_HT_header.append(_draw_header)
-
+    # UI types (VIEW3D_MT_editor_menus, ...) are not registered yet while startup
+    # modules register; _tick attaches the header button once they exist.
     if not any(getattr(h, "__name__", "") == "_on_load" for h in bpy.app.handlers.load_post):
         bpy.app.handlers.load_post.append(_on_load)
 
@@ -1473,6 +1510,15 @@ def register():
             traceback.print_exc()
 
 
+def _remove_ui_hooks():
+    for owner, fn in list(_UI_HOOKS):
+        try:
+            owner.remove(fn)
+        except Exception:
+            pass
+    _UI_HOOKS.clear()
+
+
 def unregister():
     global _TIMER_OK
     _CANCEL.set()
@@ -1482,6 +1528,7 @@ def unregister():
         except Exception:
             pass
         _TIMER_OK = False
+    _remove_ui_hooks()
     try:
         bpy.types.VIEW3D_HT_header.remove(_draw_header)
     except Exception:
