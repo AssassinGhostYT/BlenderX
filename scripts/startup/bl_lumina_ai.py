@@ -20,6 +20,7 @@ import os
 import queue
 import re
 import ssl
+import sys
 import threading
 import traceback
 
@@ -187,7 +188,12 @@ def _load_cfg():
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict):
-            _CFG.update({k: data.get(k) for k in ("provider", "model", "key") if data.get(k) is not None})
+            if data.get("provider") in ("opencode", "gemini"):
+                _CFG["provider"] = data.get("provider")
+            if isinstance(data.get("model"), str) and data.get("model").strip():
+                _CFG["model"] = data.get("model").strip()
+            if isinstance(data.get("key"), str):
+                _CFG["key"] = data.get("key")
             hist = data.get("history")
             if isinstance(hist, list):
                 _HISTORY = [
@@ -254,7 +260,7 @@ def _scene_context():
         if sc is None:
             return "Sin escena activa."
         lines = []
-        lines.append("Blender %s | plataforma: %s" % (_bpy.app.version_string, _bpy.app.platform))
+        lines.append("Blender %s | plataforma: %s" % (_bpy.app.version_string, sys.platform))
         path = getattr(_bpy.data, "filepath", "") or "(sin guardar)"
         lines.append("Archivo .blend: %s" % path)
         lines.append("Escena: %s | motor: %s | frame %s" % (sc.name, sc.render.engine, sc.frame_current))
@@ -318,13 +324,15 @@ def _ssl_context(unverified=False):
         return ssl.create_default_context()
 
 
-def _http_json(url, headers, body, timeout=180):
+def _http_json(url, headers, body, timeout=240):
     """POST JSON and return (dict, error_string). Uses only the stdlib."""
     import urllib.error
     import urllib.request
 
     raw = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=raw, method="POST")
+    req.add_header("Accept", "application/json")
+    req.add_header("User-Agent", "LuminaAI-Blender/1.0")
     for k, v in headers.items():
         req.add_header(k, v)
     last = None
@@ -521,6 +529,12 @@ def _run_opencode(key, model, system, user_text):
             low = err.lower()
             if use_tools and ("tool" in low or "400" in low or "422" in low):
                 use_tools = False
+                messages[0]["content"] += (
+                    "\n\nIMPORTANTE: este modelo no tiene herramientas nativas disponibles. "
+                    "Para actuar responde EXACTAMENTE con un bloque ```json "
+                    "{\"tool\":\"run_python\",\"args\":{\"code\":\"...\"}}``` "
+                    "y nada más; recibirás el resultado para continuar."
+                )
                 continue
             if messages and isinstance(messages[-1].get("content"), list):
                 parts = [p for p in messages[-1]["content"] if p.get("type") != "image_url"]
@@ -685,9 +699,12 @@ def _drain_ui():
             except Exception:
                 pass
     if changed:
-        for w in bpy.context.window_manager.windows:
-            for a in w.screen.areas:
-                a.tag_redraw()
+        try:
+            for w in bpy.context.window_manager.windows:
+                for a in w.screen.areas:
+                    a.tag_redraw()
+        except Exception:
+            pass
 
 
 def _tick():
@@ -935,11 +952,12 @@ def register():
         name="Mensaje", description="Escribe aquí lo que quieres que haga la AI", default=""
     )
     bpy.types.Scene.lumina_ai_provider = EnumProperty(
-        name="Proveedor", items=_PROVIDERS, default=_CFG.get("provider", "opencode"),
+        name="Proveedor", items=_PROVIDERS,
+        default=_CFG.get("provider") if _CFG.get("provider") in ("opencode", "gemini") else "opencode",
         update=_on_provider,
     )
     bpy.types.Scene.lumina_ai_model = StringProperty(
-        name="Modelo", default=_CFG.get("model", _DEFAULT_MODELS["opencode"]), update=_on_setting
+        name="Modelo", default=_CFG.get("model") or _DEFAULT_MODELS["opencode"], update=_on_setting
     )
     bpy.types.Scene.lumina_ai_key = StringProperty(
         name="API Key", subtype="PASSWORD", default=_CFG.get("key", ""), update=_on_setting
